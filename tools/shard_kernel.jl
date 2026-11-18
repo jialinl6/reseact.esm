@@ -129,11 +129,12 @@ mutable struct ShardState
     docCAP0
     cd
     fmid::Bool              # RESEACT_FORCING_TIME=midstep: the chemistry reads th.tf
+    data_sources            # the model document's, for the band program (see build!)
     ShardState(wid::Int, C::Int, NS::Int) =
         new(wid, C, NS, nothing, Dict{String,Any}(), nothing, Float64[],
             nothing, Symbol[], Dict{String,Int}(), Int[], nothing,
             nothing, nothing, nothing, nothing, nothing, nothing,
-            nothing, nothing, nothing, nothing, false)
+            nothing, nothing, nothing, nothing, false, nothing)
 end
 
 wsay(st::ShardState, s) = (println("  [shard $(st.wid)] " * s); flush(stdout))
@@ -158,6 +159,7 @@ function prepare_doc!(cfg::Dict)
     tl = time()
     st.docCAP0 = Logging.with_logger(Logging.NullLogger()) do
         file = EA.load_path(cfg["model"]; metaparameters = cfg["capmp"])
+        st.data_sources = file.data_sources
         flat = EA.flatten(file)
         pre  = EA.algebraic_states_to_observeds(flat)
         flat = EA.promote_downstream_shapes(pre)
@@ -217,13 +219,16 @@ function build!(st::ShardState, cfg::Dict, ca::Dict{String,Any},
 
     tj = time()
     # The band build takes exactly the capacity RHS's build kwargs, and that RHS
-    # has no DiscreteMaterializer, so neither does this. NOT YET RUN on the
-    # EarthSciASTDiff 0.3 port (tools/rx_band_program.jl).
+    # has no DiscreteMaterializer, so neither does this.
+    # EarthSciASTDiff 0.6: the capacity document carries no data_sources, so the
+    # data-fed parameters' sources come from the model document this shard loaded
+    # (as tools/adjoint_gradient.jl passes them for the driver's band program).
     st.band = Logging.with_logger(Logging.NullLogger()) do
         RBP.band_program(EA.coerce_esm_file(st.cd); model_name = "Flattened",
             source_layout = (u0 = u0c, p = pc, var_map = vmc),
             build_kwargs = (; parameter_overrides = ov, const_arrays = ca,
-                              param_arrays = st.pa))
+                              param_arrays = st.pa),
+            data_sources = st.data_sources)
     end
     tjac = time() - tj
     memlog(st, "band program")

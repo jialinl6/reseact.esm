@@ -369,7 +369,15 @@ const SLICE = native_slice(res = RES, lon0 = _envi("LON0"), lat0 = _envi("LAT0")
 const GRID_MP  = SLICE.metaparameters
 const NLEV_EFF = GRID_MP["NLEV"]
 const T_END    = T0 + NMACRO * MACRO_DT
-const NDAYS    = forcing_days_for(T0, T_END)
+# RESEACT_ADJ_MORE_T0="t,t,...": MORE WINDOWS IN THE SAME LAUNCH (section 12, at the end of this
+# file). Each is NMACRO macro steps from the given start time, differentiated with the programs this
+# launch has already compiled, at the same parameter values; its start state is the record of
+# RESEACT_START_ZARR at that time. Set-up is most of a launch (about 2,700 s at CONUS 13x7x30 against
+# about 360 s for a 24 h forward pass and backward sweep with 8 shards), so this is how a loss summed
+# over several windows is differentiated without paying set-up per window. Unset: nothing changes.
+const MORE_T0  = Float64[parse(Float64, x) for x in
+                         split(get(ENV, "RESEACT_ADJ_MORE_T0", ""), ','; keepempty = false)]
+const NDAYS    = forcing_days_for(T0, maximum(vcat(T0, MORE_T0)) + NMACRO * MACRO_DT)
 const RTOL, ATOL_T, ATOL_C = 1e-4, 1e-6, 1e-9
 
 say("=== $LABEL : TIME-LOOP ADJOINT ($(basename(MODEL))) " *
@@ -1042,6 +1050,11 @@ const STOPS  = sort!(unique!(vcat(collect((T0 + MACRO_DT):MACRO_DT:(T_END - 1e-9
 say(@sprintf("  %d macro stops over [%.0f, %.0f] s, %d of them GEOS-FP boundaries",
              length(STOPS), T0, T_END, length(FSTOPS)))
 
+# The window `forward_pass` runs over. The stages below use the launch's own window (T0, UBASE);
+# section 12 points these at each further window in turn.
+const WIN_T0 = Ref(T0); const WIN_U = Ref(UBASE)
+const WIN_STOPS = Ref(STOPS); const WIN_FSTOPS = Ref{Set{Float64}}(Set{Float64}(FSTOPS))
+
 const CUR_EPOCH = Ref(NaN)
 function refresh_forcing(t)
     tr = time()
@@ -1179,12 +1192,12 @@ keeps the inner state tapes (no replay needed on the way back); `record=false`
 is the memory-lean default.
 """
 function forward_pass(; record::Bool = false)
-    refresh_forcing(T0); epoch = T0
-    u = copy(UBASE); tcur = T0; dtT = DT0T; dtC = DT0C
+    refresh_forcing(WIN_T0[]); epoch = WIN_T0[]
+    u = copy(WIN_U[]); tcur = WIN_T0[]; dtT = DT0T; dtC = DT0C
     ckpts = Ckpt[]; tapes = Any[]; counts = NTuple{4,Int}[]
     empty!(EXEC_T); empty!(EXEC_N)   # the decomposition covers exactly the timed loop
     gc_mark!(); tstart = time()
-    for tnext in STOPS
+    for tnext in WIN_STOPS[]
         tnext <= tcur + 1e-9 && continue
         ustart = copy(u)
         tf = tforce(tcur, tnext)
@@ -1193,7 +1206,7 @@ function forward_pass(; record::Bool = false)
         push!(ckpts, Ckpt(ustart, tcur, dtT, dtC, epoch, tf, sT, sC))
         push!(counts, cnt); record && push!(tapes, (tpT, tpC))
         tcur = tnext
-        if round(tnext; digits = 6) in FSTOPS
+        if round(tnext; digits = 6) in WIN_FSTOPS[]
             refresh_forcing(tnext); epoch = tnext
         end
     end
@@ -1914,5 +1927,74 @@ for k in PNAMES
     @printf("RESULT label=%s param=%s theta0=%.10g obj=%s nmacro=%d window_s=%.0f grid=%dx%dx%d nstates=%d ujitter=%g J=%.10g dJ_dtheta=%.10e\n",
             LABEL, String(k), Float64(getfield(p, k)), OBJSPEC, NMACRO, T_END - T0,
             GRID_MP["NLON"], GRID_MP["NLAT"], NLEV_EFF, N, UJIT, dot(WOBJ, UEND), gacc[k])
+end
+# --------------------------------------------------------------------------- #
+# 12. More windows in the same launch (RESEACT_ADJ_MORE_T0; see where MORE_T0 is read).
+#     The launch's own window has gone through the stages above, untouched. Each further
+#     window repeats the forward pass and the backward sweep with the SAME compiled programs
+#     and parameter values, from its own start state, and writes its own gradient file
+#     (<RESEACT_ADJ_CSV minus .csv>_w<i>.csv, i = 2, 3, ...; the same columns). Nothing is
+#     carried from one window to the next: the step-size memory, the checkpoints, the
+#     gradient accumulator and the clamp/retry counters all start afresh. A window in which a
+#     reverse step goes non-finite stops the launch (the stages' repair path is not repeated
+#     here): rerun that window as a launch of its own.
+# --------------------------------------------------------------------------- #
+function window_stops(t0::Float64)
+    t1 = t0 + NMACRO * MACRO_DT
+    fs = Set{Float64}(round(t; digits = 6) for t in TSTOPS if t0 + 1e-6 < t <= t1 + 1e-6)
+    st = sort!(unique!(vcat(collect((t0 + MACRO_DT):MACRO_DT:(t1 - 1e-9)), collect(fs), Float64[t1])))
+    return st, fs
+end
+function run_more_window!(iw::Int, t0::Float64)
+    global UEND, CKPTS, TAPES, COUNTS, T_FWD, NCLAMPED, REPLAY_MAXREL, NVJP_RETRIES
+    say(@sprintf("\n==== WINDOW %d: T0 = %.0f s, %d macro steps ====", iw, t0, NMACRO))
+    ub = copy(u0)
+    start_state!(ub, var_map, START_ZARR, t0; say = say)
+    st, fs = window_stops(t0)
+    WIN_T0[] = t0; WIN_U[] = ub; WIN_STOPS[] = st; WIN_FSTOPS[] = fs
+    UEND, CKPTS, TAPES, COUNTS, T_FWD = forward_pass(; record = KEEPTAPE)
+    all(isfinite, UEND) || error("window $iw: non-finite state at the end of the window")
+    J = dot(WOBJ, UEND)
+    say(@sprintf("  window %d forward pass %.2f s over %d macro steps (%.3f s/macro step)",
+                 iw, T_FWD, length(CKPTS), T_FWD / length(CKPTS)))
+    say(@sprintf("  window %d J = %.15g", iw, J))
+    for k in PNAMES; gacc[k] = 0.0; end
+    NCLAMPED = 0; REPLAY_MAXREL = 0.0; NVJP_RETRIES = 0; BADREC[] = nothing
+    SHARDS > 0 && (SHARD.stats = ShardStats())
+    gc_mark!(); ts = time()
+    _, _, nv = backward_sweep(WOBJ)
+    tb = time() - ts
+    say(@sprintf("  window %d backward sweep %.2f s over %d macro steps (%.3f s/macro step), %d VJP calls",
+                 iw, tb, length(CKPTS), tb / length(CKPTS), nv))
+    BADREC[] === nothing ||
+        error("window $iw: a reverse step went non-finite ($(BADREC[].label)); " *
+              "rerun this window as a launch of its own")
+    nz = count(k -> gacc[k] != 0.0, PNAMES)
+    say(@sprintf("  window %d: %d of %d components nonzero", iw, nz, length(PNAMES)))
+    if !isempty(ADJCSV)
+        f = replace(ADJCSV, r"\.csv$" => "") * "_w$iw.csv"
+        open(f, "w") do io
+            println(io, "param,theta0,dJ_dtheta,objective,nmacro,window_s,grid,nstates,J,ujitter")
+            for k in sort(collect(PNAMES); by = kk -> -abs(gacc[kk]))
+                println(io, join((String(k), Float64(getfield(p, k)), gacc[k], OBJSPEC,
+                                  NMACRO, NMACRO * MACRO_DT,
+                                  "$(GRID_MP["NLON"])x$(GRID_MP["NLAT"])x$NLEV_EFF",
+                                  N, J, UJIT), ","))
+            end
+        end
+        say("  wrote $f")
+    end
+    return nothing
+end
+if !isempty(MORE_T0)
+    (want("fwd") && want("adj")) || error("RESEACT_ADJ_MORE_T0 needs the stages fwd,adj")
+    isempty(START_ZARR) && error("RESEACT_ADJ_MORE_T0 needs RESEACT_START_ZARR (each window's start state)")
+    (SUBCYCLE || BUCKETK > 0 || DEVLOOP != "0" || UJIT > 0) &&
+        error("RESEACT_ADJ_MORE_T0 is not supported with RESEACT_SUBCYCLE, RESEACT_BUCKET, " *
+              "RESEACT_ADJ_DEVLOOP or a jittered base point")
+    BADREC[] === nothing || error("RESEACT_ADJ_MORE_T0: the first window's sweep went non-finite; stopping")
+    for (i, t0w) in enumerate(MORE_T0)
+        run_more_window!(i + 1, t0w)
+    end
 end
 say("DONE $LABEL")

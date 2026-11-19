@@ -67,8 +67,12 @@
 #                      14 with NLON=7 is the old central-US box)
 #   RESEACT_NLON/NLAT/NLEV  grid dims                 (default 13/7/72 = CONUS.
 #                      Native 4x5 bounds: NLON <= 57, NLAT <= 17, NLEV <= 72.)
-#   RESEACT_T0         start, s since 2016-01-01T00:00:00Z (default 5400 = 01:30Z).
-#                      Also the model's solar epoch, so t IS the UTC clock.
+#   RESEACT_EPOCH      the epoch, yyyy-mm-dd (default 2016-01-01): model time t is seconds
+#                      since that day's 00:00Z. One setting for the GEOS-FP day files, the NEI
+#                      month and the model's clock (sun angle, deposition season, emission
+#                      calendar) -- see EPOCH_DATE in split_common.jl. A run stays inside
+#                      the epoch's month.
+#   RESEACT_T0         start, s since the epoch (default 5400 = 01:30Z on the epoch day).
 #   RESEACT_SOLVE_SECS window length, s               (default 604800 = 7 days)
 #   RESEACT_MACRO_DT   Lie-Trotter interval, s        (default 300)
 #   RESEACT_MIN_MACRO_DT  bisection floor, s          (default 9 = five halvings)
@@ -142,7 +146,8 @@ say(s) = (println(s); flush(stdout))
 
 const MODEL      = get(ENV, "RESEACT_MODEL", joinpath(REPO, "reseact.esm"))
 const LABEL      = get(ENV, "RESEACT_LABEL", "reseact")
-# One week of GEOS-FP, starting 01:30Z on 2016-01-01. T0=5400 is not arbitrary:
+# One week of GEOS-FP, starting 01:30Z on the epoch day (RESEACT_EPOCH, default
+# 2016-01-01). T0=5400 is not arbitrary:
 # it is the first A3 record centre, so the very first macro step already has both
 # bracketing records of every cadence. `reseact_forcing(...; ndays)` hands the
 # providers a `t -> url` resolver and EarthSciIO locates each record inside its
@@ -212,12 +217,13 @@ const LU = LinearSolve.GenericLUFactorization()
 # formulas, with the hour taken continuously where FastJX reads the clock in
 # whole seconds; the label is the domain centre's.
 const K_GAMMA, D2R = 0.01721420632103996, 0.017453292519943295
+const DOY0 = Dates.dayofyear(EPOCH_DATE)
 # The digest's cos_sza column labels ONE point -- the domain centre -- so a wider
 # slice does not go on being described by the sun over the middle of the old one.
 const LON_MID = sum(SLICE.lon_deg) / 2
 const LAT_MID = sum(SLICE.lat_deg) / 2
 function cos_sza(t, lat, lon)
-    g = K_GAMMA * (-12 / 24 + t / 86400)                       # doy0=1, hour0=0
+    g = K_GAMMA * (DOY0 - 1 - 12 / 24 + t / 86400)             # doy0 = the epoch's day of year, hour0=0
     dec = 0.006918 - 0.399912cos(g) + 0.070257sin(g) - 0.006758cos(2g) +
           0.000907sin(2g) - 0.002697cos(3g) + 0.00148sin(3g)
     eqt = 229.18 * (0.000075 + 0.001868cos(g) - 0.032077sin(g) -

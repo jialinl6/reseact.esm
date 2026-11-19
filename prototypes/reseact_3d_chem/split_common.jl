@@ -265,8 +265,17 @@ end
 # inventory -- there is only one year of NEI, and running 2016 emissions under
 # 2013 weather would be a silent inconsistency of exactly the kind the
 # LON0/LAT0-vs-lon0_deg seam was made to prevent.
+#
+# RESEACT_EPOCH (yyyy-mm-dd, default 2016-01-01) is the ONE setting for the
+# epoch. It picks the GEOS-FP day files and the NEI month here, and
+# `reseact_forcing` hands the same instant to the model as the overrides
+# Transport3D.t_ref and NEIRegrid.t_ref, so the weather, the emission month, the
+# sun angle, the deposition season and the emission calendar cannot disagree.
+# The .esm defaults (2016-01-01) are what the default reproduces.
 # --------------------------------------------------------------------------- #
-const EPOCH_DATE = Dates.Date(2016, 1, 1)
+const EPOCH_DATE = Dates.Date(get(ENV, "RESEACT_EPOCH", "2016-01-01"))
+"""The epoch as Unix seconds: the value of the model's two `t_ref` parameters."""
+epoch_unix() = Dates.datetime2unix(Dates.DateTime(EPOCH_DATE))
 
 # The resolution table lives in its own dependency-free file so that
 # run_reseact_adjoint.jl -- a LAUNCHER, which must know the CONUS index box for
@@ -332,7 +341,10 @@ function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
     params = Dict(
         "GEOSFP.t_interp_ref_I3" => 0.0, "GEOSFP.dt_interp_I3" => 10800.0,
         "GEOSFP.t_interp_ref_A3" => 5400.0, "GEOSFP.dt_interp_A3" => 10800.0,
-        "GEOSFP.t_interp_ref_A1" => 1800.0, "GEOSFP.dt_interp_A1" => 3600.0)
+        "GEOSFP.t_interp_ref_A1" => 1800.0, "GEOSFP.dt_interp_A1" => 3600.0,
+        # The model's clock: t + t_ref is UTC. Both come from EPOCH_DATE, the
+        # date the day files and the NEI month above are picked from.
+        "Transport3D.t_ref" => epoch_unix(), "NEIRegrid.t_ref" => epoch_unix())
     # --- NEI2016 emissions ---------------------------------------------------
     # CONST, not discrete, and that is a design decision worth stating.
     #

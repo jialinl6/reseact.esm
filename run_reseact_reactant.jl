@@ -160,10 +160,11 @@ const RTOL, ATOL_T, ATOL_C = 1e-4, 1e-6, 1e-9
 
 # Row-label sun angle at the domain centre (see run_reseact.jl).
 const K_GAMMA, D2R = 0.01721420632103996, 0.017453292519943295
+const DOY0 = Dates.dayofyear(EPOCH_DATE)
 const LON_MID = sum(SLICE.lon_deg) / 2
 const LAT_MID = sum(SLICE.lat_deg) / 2
 function cos_sza(t, lat, lon)
-    g = K_GAMMA * (-12 / 24 + t / 86400)
+    g = K_GAMMA * (DOY0 - 1 - 12 / 24 + t / 86400)
     dec = 0.006918 - 0.399912cos(g) + 0.070257sin(g) - 0.006758cos(2g) +
           0.000907sin(2g) - 0.002697cos(3g) + 0.00148sin(3g)
     eqt = 229.18 * (0.000075 + 0.001868cos(g) - 0.032077sin(g) -

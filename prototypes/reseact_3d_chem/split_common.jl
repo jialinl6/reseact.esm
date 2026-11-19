@@ -256,10 +256,11 @@ end
 # the forcing silently freezes for the rest of the run. `ndays` must therefore
 # cover the run end plus one more tick -- `forcing_days_for` does that.
 #
-# Model time is seconds since 2016-01-01T00:00:00Z, so day d is EPOCH_DATE + d.
-# The .esm carries the same epoch as the parameters Transport3D.t_ref (which
-# FastJX's solar position and the deposition season read as t + t_ref) and
-# NEIRegrid.t_ref; EPOCH_DATE here and those two defaults must agree.
+# Model time is seconds since EPOCH_DATE 00:00Z, so day d is EPOCH_DATE + d.
+# The .esm carries the epoch as the parameters Transport3D.t_ref (which FastJX's
+# solar position and the deposition season read as t + t_ref) and
+# NEIRegrid.t_ref; `check_epoch` below stops a build whose two values are not
+# EPOCH_DATE.
 #
 # 2016, not 2013, so the meteorology year matches the NEI2016 emissions
 # inventory -- there is only one year of NEI, and running 2016 emissions under
@@ -276,6 +277,28 @@ end
 const EPOCH_DATE = Dates.Date(get(ENV, "RESEACT_EPOCH", "2016-01-01"))
 """The epoch as Unix seconds: the value of the model's two `t_ref` parameters."""
 epoch_unix() = Dates.datetime2unix(Dates.DateTime(EPOCH_DATE))
+
+"""
+    check_epoch(overrides)
+
+Stop unless the model clock a build is about to receive is `EPOCH_DATE`, then
+print the epoch. `overrides` is the parameter-override dictionary of the build; a
+missing `t_ref` means the .esm default (2016-01-01). Without this, a runner that
+drops `reseact_forcing(...).parameters` reads the day files and NEI month of
+`RESEACT_EPOCH` under a January sun and emission calendar, and nothing fails.
+"""
+function check_epoch(overrides::AbstractDict)
+    for k in ("Transport3D.t_ref", "NEIRegrid.t_ref")
+        v = Float64(get(overrides, k, 1451606400.0))
+        v == epoch_unix() || throw(ArgumentError(
+            "$k = $v, but the epoch (RESEACT_EPOCH) is $EPOCH_DATE = $(epoch_unix()); " *
+            "pass reseact_forcing(...).parameters to the build"))
+    end
+    println("EPOCH ", EPOCH_DATE, "  model clock t_ref = ", Int64(epoch_unix()),
+            " s (Transport3D.t_ref, NEIRegrid.t_ref)")
+    flush(stdout)
+    return nothing
+end
 
 # The resolution table lives in its own dependency-free file so that
 # run_reseact_adjoint.jl -- a LAUNCHER, which must know the CONUS index box for
@@ -714,6 +737,7 @@ function build_split_run(docs, tspan; providers = nothing,
     # run with the two disagreeing produces a complete, plausible trajectory of
     # the wrong place. They win over `parameters` for the same reason.
     merge!(overrides, Dict{String,Float64}(k => Float64(v) for (k, v) in slice.parameters))
+    check_epoch(overrides)
 
     # --- forcing wiring (once): const providers -> const_arrays; discrete -> live
     #     buffers in param_arrays that a single refresh callback rewrites in place.

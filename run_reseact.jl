@@ -91,6 +91,8 @@
 #                      keyed on the model, the metaparameters, this repo's HEAD and the
 #                      EarthSciAST/Splitter/Diff sources (see setup_cache.jl)
 #   RESEACT_ZARR       gridded output store           (default: none)
+#   RESEACT_START_ZARR start from the record at T0 of this store, written by an earlier
+#                      run with RESEACT_ZARR          (default: none = the default initial state)
 #   RESEACT_OUT_EVERY  write one record every N macro steps  (default 12 = hourly)
 #   RESEACT_FLUSH_EVERY  commit the sink every N written records (default 12)
 #   RESEACT_CSV        also write the digest as CSV   (default: none)
@@ -142,6 +144,7 @@ include(joinpath(CHEMDIR, "blockdiag_local.jl")); using .BlockDiag
 include(joinpath(CHEMDIR, "block_jac.jl"))
 include(joinpath(RXDIR, "op_split.jl"))
 include(joinpath(REPO, "tools", "grid_resize.jl")); using .GridResize
+include(joinpath(REPO, "tools", "start_state.jl"))
 say(s) = (println(s); flush(stdout))
 
 const MODEL      = get(ENV, "RESEACT_MODEL", joinpath(REPO, "reseact.esm"))
@@ -355,6 +358,11 @@ let dp0 = hydrostatic_dp(run.merged_param, ff.const_arrays, T0; slice = run.slic
     for c in P.cells
         u[(P.cell_pos[c] - 1) * P.NS + mb] = dp0(c[1], c[2], c[3])
     end
+end
+# RESEACT_START_ZARR: every state from saved fields instead (tools/start_state.jl).
+if !isempty(START_ZARR)
+    start_state!(run.u0, run.var_map, START_ZARR, T0; say = say)
+    u = run.u0[P.sm_of_cm]
 end
 o3rng = P.base_pos["SuperFast.O3"]:P.NS:P.N
 ohrng = P.base_pos["SuperFast.OH"]:P.NS:P.N

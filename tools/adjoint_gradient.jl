@@ -185,6 +185,7 @@ include(joinpath(CHEMDIR, "split_common.jl"))
 include(joinpath(CHEMDIR, "blockdiag_local.jl")); using .BlockDiag
 include(joinpath(CHEMDIR, "block_jac.jl"))
 include(joinpath(REPO, "tools", "grid_resize.jl")); using .GridResize
+include(joinpath(REPO, "tools", "start_state.jl"))
 say(s) = (println(s); flush(stdout))
 
 const MODEL    = get(ENV, "RESEACT_MODEL", joinpath(REPO, "reseact.esm"))
@@ -466,6 +467,8 @@ let dp0 = hydrostatic_dp(merged_param, ff.const_arrays, T0; slice = SLICE)
                       parse(Int, mm.captures[3]))
     end
 end
+# RESEACT_START_ZARR: every state from saved fields instead (tools/start_state.jl).
+isempty(START_ZARR) || start_state!(u0, var_map, START_ZARR, T0; say = say)
 
 include(joinpath(RXDIR, "rx_traced_integrator.jl"))
 const RTI = RxTracedIntegrator

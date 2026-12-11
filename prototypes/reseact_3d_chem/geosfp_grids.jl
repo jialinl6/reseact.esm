@@ -68,7 +68,19 @@ const GEOSFP_GRIDS = Dict{String,GEOSFPGrid}(
     "0.25x0.3125"    => GEOSFPGrid("GEOS_0.25x0.3125", "025x03125", 0.3125, 0.25,
                                    -180.0, -90.0, 1152, 721, (176, 464, 193, 97)),
     "0.25x0.3125_CH" => GEOSFPGrid("GEOS_0.25x0.3125_CH", "025x03125.CH", 0.3125, 0.25,
-                                   70.0, 15.0, 225, 161, (32, 40, 161, 81)))
+                                   70.0, 15.0, 225, 161, (32, 40, 161, 81)),
+    # 0.5x0.625 North America: NOT on the public mirrors (see the note above). The
+    # files are GEOS-Chem's own nested-window input, made locally by cropping the
+    # global 0.25x0.3125 files to lon -130..-60, lat 9.75..60 and keeping every
+    # second point (lat 10.0, 10.5, ... 60.0; lon -130.0, -129.375, ... -60.0):
+    # 113 x 101 x 72, point samples of the 0.25 fields. Read them with
+    # RESEACT_GEOSFP_ROOT=file://<dir holding GEOS_0.5x0.625_NA/> (split_common.jl).
+    # The CONUS box is GEOS-Chem's nested interior: lon centres -125..-66.875
+    # (94 cells), lat points 24.5..49.5 (51 rows). The transport treats the two end
+    # rows as half height, so rows 2..50 (25..49 N) are GEOS-Chem's 49 interior
+    # rows and rows 1 and 51 lie in its buffer.
+    "0.5x0.625_NA"   => GEOSFPGrid("GEOS_0.5x0.625_NA", "05x0625.NA", 0.625, 0.5,
+                                   -130.0, 10.0, 113, 101, (8, 29, 94, 51)))
 
 """The [`GEOSFPGrid`] row for `res`, or an error naming the rows that exist."""
 function geosfp_grid(res::AbstractString)

@@ -207,6 +207,10 @@ const GRID_MP  = SLICE.metaparameters
 const NLEV_EFF = GRID_MP["NLEV"]
 const T_END = T0 + SOLVE_SECS
 const RTOL, ATOL, ATOL_T = 1e-4, 1e-9, 1e-6
+# RESEACT_RTOL_CHEM: relative tolerance of the chemistry half only (default = RTOL,
+# so nothing changes when it is unset). GEOS-Chem's own chemistry runs at 1e-2
+# (fullchem_mod.F90: RTOL = 1e-2 * KppTolScale). The transport half keeps RTOL.
+const RTOL_CHEM = parse(Float64, get(ENV, "RESEACT_RTOL_CHEM", string(RTOL)))
 # GENERIC LU, not LUFactorization: on the BlockDiagonal W, LUFactorization calls
 # the non-mutating lu(W), which copies every cell's block into a fresh result one
 # block at a time; GenericLUFactorization reaches EarthSciMLBase's fused
@@ -318,6 +322,8 @@ jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = Ma
 say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
                              JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
                                                 "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
+say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM); transport rtol %.1e atol %.1e",
+    RTOL_CHEM, ATOL, RTOL, ATOL_T))
 u = run.u0[P.sm_of_cm]
 foreach(d -> d.materialize!(), run.dms)
 # RESEACT_JAC_CHECK=1: the symbolic Jacobian against ForwardDiff's, at T0 on the
@@ -552,7 +558,7 @@ while t < T_END - 1e-9
     TFORCE[] = t + (tnext - t) / 2
     res = lie_trotter_solve_bisect(f_trans_run!, fc, u, (t, tnext), run.p, inner_algs;
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
-        reltols = (RTOL, RTOL), abstols = (ATOL_T, ATOL),
+        reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL),
         refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true,
         on_bisect = (a, b) -> (global nbisect += 1;
                                say(@sprintf("    bisecting [%.0f, %.0f]", a, b))))

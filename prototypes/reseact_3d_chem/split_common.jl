@@ -316,9 +316,15 @@ function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
     ndays >= 1 || throw(ArgumentError("ndays must be >= 1, got $ndays"))
     g = geosfp_grid(res)
     cache = EarthSciIO.Cache()
+    # RESEACT_GEOSFP_ROOT: where the GEOS_<grid>/GEOS_FP/yyyy/mm/ day files are
+    # read from. Default = the public archive. A grid that exists only on local
+    # disk (0.5x0.625_NA) is read with a file:// root; EarthSciIO copies each file
+    # into its cache on the first (online) read like any other source.
+    root = rstrip(get(ENV, "RESEACT_GEOSFP_ROOT",
+                      "https://geos-chem.s3-us-west-2.amazonaws.com"), '/')
     function url(coll, t)
         d = EPOCH_DATE + Dates.Day(floor(Int, t / 86400))
-        return string("https://geos-chem.s3-us-west-2.amazonaws.com/", g.dir, "/GEOS_FP/",
+        return string(root, "/", g.dir, "/GEOS_FP/",
                       Dates.format(d, "yyyy/mm"), "/GEOSFP.", Dates.format(d, "yyyymmdd"),
                       ".", coll, ".", g.suffix, ".nc")
     end

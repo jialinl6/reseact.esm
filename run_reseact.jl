@@ -261,7 +261,7 @@ let nt = Threads.nthreads(),
 end
 validate_reseact(MODEL; metaparameters = GRID_MP, say = say)
 docs, parts = prepare_split_docs(MODEL; metaparameters = GRID_MP, return_parts = true, say = say)
-ff = reseact_forcing(CHEMDIR; ndays = NDAYS, res = SLICE.res)
+ff = reseact_forcing(CHEMDIR; ndays = NDAYS, res = SLICE.res, t0 = T0, tf = T_END)
 # When NLEV<72 the `lev` axis is shorter than the 72-entry hybrid table; slice the
 # vertical coefs to match (a truncated column, k=1 = surface).
 ff = merge(ff, (; const_arrays = GridResize.slice_hybrid_coefs(ff.const_arrays, NLEV_EFF)))

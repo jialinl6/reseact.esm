@@ -312,7 +312,8 @@ the one extra day the last bracket's successor may land in."""
 forcing_days_for(t0, tf) = Int(floor(tf / 86400)) + 2
 
 function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
-                         nei_sector::AbstractString = "mrggrid_withbeis_withrwc")
+                         nei_sector::AbstractString = "mrggrid_withbeis_withrwc",
+                         t0::Union{Real,Nothing} = nothing, tf::Union{Real,Nothing} = nothing)
     ndays >= 1 || throw(ArgumentError("ndays must be >= 1, got $ndays"))
     g = geosfp_grid(res)
     cache = EarthSciIO.Cache()
@@ -389,17 +390,45 @@ function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
     # The price is that ONE month's map is frozen for the whole run, so a run
     # that crosses a month boundary would silently use the wrong month for its
     # tail. Refuse that rather than allow it.
-    t_end = EPOCH_DATE + Dates.Day(ndays)
-    Dates.month(t_end) == Dates.month(EPOCH_DATE) &&
-        Dates.year(t_end) == Dates.year(EPOCH_DATE) || throw(ArgumentError(
-            "ndays=$ndays runs from $EPOCH_DATE to $t_end, crossing a month " *
-            "boundary; the NEI2016 emissions map is regridded ONCE at build " *
-            "time from a single monthly file and would be stale after the " *
-            "boundary. Shorten the run, or make the F_* providers discrete " *
-            "with monthly ticks and re-measure the RHS IR cost first."))
+    #
+    # RESEACT_NEI_MONTH (1..12) names the emission month on its own. Unset, it is
+    # the epoch's month and the check below is the old one: epoch + `ndays` (the
+    # weather days, two more than the run needs) must stay inside the month. Set,
+    # the clock (the epoch) is free of the emission month: an epoch on the last
+    # day of the previous month lets a run start at 00:00Z on the 1st, which an
+    # epoch on the 1st cannot (its first weather record is 01:30Z). The check is
+    # then on the run itself when the caller passes its window `t0`, `tf` (model
+    # seconds): start and end inside the emission month, the end allowed ON the
+    # first instant of the next month. A caller that passes no window with the
+    # month set (a download tool) is not checked.
+    nei_env = get(ENV, "RESEACT_NEI_MONTH", "")
+    nei_m = isempty(nei_env) ? Dates.month(EPOCH_DATE) : parse(Int, nei_env)
+    1 <= nei_m <= 12 || throw(ArgumentError("RESEACT_NEI_MONTH must be 1..12, got $nei_env"))
+    if t0 !== nothing && tf !== nothing && !isempty(nei_env)
+        a = Dates.DateTime(EPOCH_DATE) + Dates.Second(round(Int, t0))
+        b = Dates.DateTime(EPOCH_DATE) + Dates.Second(round(Int, tf))
+        lo = Dates.DateTime(Dates.year(a), nei_m, 1); hi = lo + Dates.Month(1)
+        (lo <= a && a < b && b <= hi) || throw(ArgumentError(
+            "the run $a .. $b is not inside the emission month RESEACT_NEI_MONTH=" *
+            "$nei_m ($lo .. $hi); the NEI2016 emissions map is regridded ONCE at " *
+            "build time from a single monthly file. Run one segment per month."))
+        println("NEI month ", nei_m, " (RESEACT_NEI_MONTH); run ", a, " .. ", b, " lies inside it")
+    elseif isempty(nei_env)
+        t_end = EPOCH_DATE + Dates.Day(ndays)
+        Dates.month(t_end) == Dates.month(EPOCH_DATE) &&
+            Dates.year(t_end) == Dates.year(EPOCH_DATE) || throw(ArgumentError(
+                "ndays=$ndays runs from $EPOCH_DATE to $t_end, crossing a month " *
+                "boundary; the NEI2016 emissions map is regridded ONCE at build " *
+                "time from a single monthly file and would be stale after the " *
+                "boundary. Shorten the run, set RESEACT_NEI_MONTH and run one " *
+                "segment per month, or make the F_* providers discrete " *
+                "with monthly ticks and re-measure the RHS IR cost first."))
+    else
+        println("NEI month ", nei_m, " (RESEACT_NEI_MONTH); no run window given, not checked")
+    end
     nei_url = string("https://gaftp.epa.gov/Air/emismod/2016/v1/gridded/",
                      "monthly_netCDF/2016fh_16j_", nei_sector, "_12US1_month_",
-                     Dates.format(EPOCH_DATE, "mm"), ".ncf")
+                     lpad(nei_m, 2, '0'), ".ncf")
     # NEI species -> the SuperFast counterpart is resolved in the .esm; here we
     # only name the five the coupling needs. FORM feeds SuperFast.CH2O.
     for sp in ("NO", "NO2", "CO", "ISOP", "FORM")

@@ -91,6 +91,7 @@
 #                      keyed on the model, the metaparameters, this repo's HEAD and the
 #                      EarthSciAST/Splitter/Diff sources (see setup_cache.jl)
 #   RESEACT_ZARR       gridded output store           (default: none)
+#   RESEACT_SEED_NC    start the states a netCDF seed file names from it (tools/seed_state.jl)
 #   RESEACT_START_ZARR start from the record at T0 of this store, written by an earlier
 #                      run with RESEACT_ZARR          (default: none = the default initial state)
 #   RESEACT_OUT_EVERY  write one record every N macro steps  (default 12 = hourly)
@@ -145,6 +146,7 @@ include(joinpath(CHEMDIR, "block_jac.jl"))
 include(joinpath(RXDIR, "op_split.jl"))
 include(joinpath(REPO, "tools", "grid_resize.jl")); using .GridResize
 include(joinpath(REPO, "tools", "start_state.jl"))
+include(joinpath(REPO, "tools", "seed_state.jl"))
 say(s) = (println(s); flush(stdout))
 
 const MODEL      = get(ENV, "RESEACT_MODEL", joinpath(REPO, "reseact.esm"))
@@ -324,6 +326,13 @@ say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
                                                 "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
 say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM); transport rtol %.1e atol %.1e",
     RTOL_CHEM, ATOL, RTOL, ATOL_T))
+# RESEACT_SEED_NC: the states a seed file names start from it (tools/seed_state.jl). Done HERE, on the state in
+# the model's own order and before the air mass m(0) is set from the surface pressure below, so the air mass and
+# every state the file does not name start as usual. Not together with a restart.
+if !isempty(SEED_NC)
+    isempty(START_ZARR) || error("set RESEACT_START_ZARR (a restart) or RESEACT_SEED_NC (a seed), not both")
+    seed_state!(run.u0, run.var_map, SEED_NC; say = say)
+end
 u = run.u0[P.sm_of_cm]
 foreach(d -> d.materialize!(), run.dms)
 # RESEACT_JAC_CHECK=1: the symbolic Jacobian against ForwardDiff's, at T0 on the

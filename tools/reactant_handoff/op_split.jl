@@ -319,11 +319,12 @@ end
 (n::CellNorm)(f, u, t) = n(map(f, u), t)
 
 # One inner solver built as the splitting package builds it for a plain ODE solver (its `_build_child`), with the
-# error norm `norm` (`:default` = the library's own).
-function _direct_build(f, u0, t0::Float64, dt::Float64, p, alg, norm)
+# error norm `norm` (`:default` = the library's own). `adaptive = false` is for a fixed-step method: the package
+# builds every inner solver with `adaptive = true`, which the solver library refuses for such a method.
+function _direct_build(f, u0, t0::Float64, dt::Float64, p, alg, norm; adaptive::Bool = true)
     prob = SciMLBase.ODEProblem(f, collect(float(u0)), (t0, t0 + dt), p)
     kw = (; dt = dt, tstops = (), saveat = (), d_discontinuities = (), save_everystep = false,
-          advance_to_tstop = false, adaptive = true, controller = nothing, verbose = OS._inner_verbose(false))
+          advance_to_tstop = false, adaptive = adaptive, controller = nothing, verbose = OS._inner_verbose(false))
     return norm === :default ? SciMLBase.__init(prob, alg; kw...) :
                                SciMLBase.__init(prob, alg; kw..., internalnorm = norm)
 end
@@ -335,12 +336,19 @@ Build the two inner solvers as `kept_split` does (through the package) and keep 
 `chem_norm` (default `nothing` = the package's build untouched): the chemistry solver's error norm; the chemistry
 solver is then built here, as the package builds it, with that norm (`:default` = the library's own norm: the
 same numbers as the package's build, which is how this build is checked).
+`trans_fixed` (default `nothing` = the transport solver of `inner_algs`, untouched): a FIXED-STEP method for the
+transport half (the MTK paper version's is SSPRK22). The transport solver is then built here with that method
+and takes one step per macro step (per stretch between forcing refreshes), the whole stretch, with no error
+estimate and so no rejection; its rule in `first_dt` must be `:macro`. `inner_algs[1]` is then used only for the
+package's own build, whose transport solver is dropped.
 """
 function direct_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt::Real, reltols = nothing, abstols = nothing,
                       first_dt::Tuple{Symbol, Symbol} = (:macro, :macro), tune = nothing, chem_norm = nothing,
-                      trace::Union{Nothing, IO} = nothing)
+                      trans_fixed = nothing, trace::Union{Nothing, IO} = nothing)
     all(r -> r in (:macro, :last, :first, :auto), first_dt) ||
         error("first_dt: each rule must be :macro, :last, :first or :auto, got $first_dt")
+    (trans_fixed === nothing || first_dt[1] == :macro) ||
+        error("direct_split: a fixed-step transport method takes the rule :macro, got $(first_dt[1])")
     ks = kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt, reltols = reltols, abstols = abstols,
                     tune = chem_norm === nothing ? tune : nothing)
     it, ic = ks.integ.child_subintegrators
@@ -351,6 +359,10 @@ function direct_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt::Real, relto
             abstols === nothing || (ch.opts.abstol = abstols[i])
         end
         tune === nothing || tune((it, ic))
+    end
+    if trans_fixed !== nothing                                # after `tune`, which is written for the chemistry solver
+        it = _direct_build(SciMLBase.ODEFunction(f_trans!), u0, Float64(t0), Float64(macro_dt), p, trans_fixed,
+                           :default; adaptive = false)
     end
     first_dt[1] == :macro || (it.opts.maxiters = typemax(Int))
     first_dt[2] == :macro || (ic.opts.maxiters = typemax(Int))
@@ -508,22 +520,27 @@ function lie_trotter_solve_bisect(f_trans!, fc, u0, tspan, p, inner_algs;
                                   on_bisect = (_t0, _tf) -> nothing,
                                   keep::Union{Nothing,Base.RefValue{Any}} = nothing,
                                   direct::Bool = false, first_dt::Tuple{Symbol, Symbol} = (:macro, :macro),
-                                  chem_norm = nothing, trace::Union{Nothing, IO} = nothing, kwargs...)
+                                  chem_norm = nothing, trans_fixed = nothing,
+                                  trace::Union{Nothing, IO} = nothing, kwargs...)
     t0 = Float64(tspan[1]); tf = Float64(tspan[2])
+    (trans_fixed === nothing || (keep !== nothing && direct)) ||
+        error("lie_trotter_solve_bisect: trans_fixed needs the directly driven solvers (keep and direct = true)")
     # `keep` (a `Ref{Any}(nothing)` the caller holds for the whole run): the FIRST attempt of the step runs on
     # solvers kept between calls (built at the first call: `kept_split`, or with `direct` the two inner solvers
     # driven directly, `direct_split`). A failed attempt is retried over two halves on fresh solvers exactly as
     # before: the recursive calls below pass no `keep`. After a failure the directly driven solvers are dropped
     # and built again at the next call (their clocks and step sizes are those of the failed attempt). The fresh
     # solvers of a retry are the package's own, so a retried step runs with the library's error norm even when
-    # `chem_norm` is given: the caller is told through `on_bisect`.
+    # `chem_norm` is given, and with the adaptive transport method of `inner_algs` even when `trans_fixed` is
+    # given: the caller is told through `on_bisect`.
     if keep === nothing
         r = lie_trotter_solve(f_trans!, fc, u0, (t0, tf), p, inner_algs;
                               macro_dt = macro_dt, kwargs...)
     elseif direct
         keep[] === nothing && (keep[] = direct_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt,
             reltols = get(kwargs, :reltols, nothing), abstols = get(kwargs, :abstols, nothing),
-            tune = get(kwargs, :tune, nothing), first_dt = first_dt, chem_norm = chem_norm, trace = trace))
+            tune = get(kwargs, :tune, nothing), first_dt = first_dt, chem_norm = chem_norm,
+            trans_fixed = trans_fixed, trace = trace))
         r = direct_split_step!(keep[], u0, (t0, tf);
             refresh = get(kwargs, :refresh, (_t -> nothing)),
             forcing_tstops = get(kwargs, :forcing_tstops, Float64[]),

@@ -498,7 +498,20 @@ const CHEM_ALG = lowercase(get(ENV, "RESEACT_CHEM_ALG", "rosenbrock23"))
 chem_alg = CHEM_ALG == "rosenbrock23" ? OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU) :
            CHEM_ALG == "trbdf2"       ? OrdinaryDiffEqSDIRK.TRBDF2(autodiff = false, linsolve = LU) :
            error("RESEACT_CHEM_ALG must be rosenbrock23 or trbdf2, got $CHEM_ALG")
-say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: SSPRK43, adaptive")
+# RESEACT_TRANS_ALG: the method of the transport half. ssprk43 (the default: nothing changes) is adaptive, with
+# four right-hand-side calls per attempt. ssprk22 (two calls per step; the MTK paper version's transport method,
+# there too one step per macro step) and ssprk33 (three calls) are FIXED-STEP methods: one step per macro step,
+# the whole macro step, with no error estimate, so no rejection and no check on the step either. Needs
+# RESEACT_KEEP_SOLVER=2 with the transport's first-step rule macro (its default). A macro step that fails and
+# is bisected is retried with ssprk43, as before.
+const TRANS_ALG = lowercase(get(ENV, "RESEACT_TRANS_ALG", "ssprk43"))
+const TRANS_FIXED = TRANS_ALG == "ssprk43" ? nothing :
+                    TRANS_ALG == "ssprk22" ? OrdinaryDiffEqSSPRK.SSPRK22() :
+                    TRANS_ALG == "ssprk33" ? OrdinaryDiffEqSSPRK.SSPRK33() :
+                    error("RESEACT_TRANS_ALG must be ssprk43, ssprk22 or ssprk33, got $TRANS_ALG")
+say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: " *
+    (TRANS_FIXED === nothing ? "SSPRK43, adaptive" :
+     uppercase(TRANS_ALG) * ", one fixed step per macro step, no error control (RESEACT_TRANS_ALG)"))
 say("    chemistry W = J - I/(g dt): " * (W_BUILD == "threaded" ? "built in one threaded pass over the blocks (RESEACT_W_BUILD=threaded)" :
                                                               "built by the solver library, one thread (RESEACT_W_BUILD=generic)"))
 inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
@@ -524,6 +537,8 @@ const FIRST_DT = let w = Symbol.(strip.(split(lowercase(get(ENV, "RESEACT_FIRST_
     (w[1], w[end])
 end
 (FIRST_DT == (:macro, :macro) || DIRECT_SPLIT) || error("RESEACT_FIRST_DT=$(join(FIRST_DT, ',')) needs RESEACT_KEEP_SOLVER=2")
+(TRANS_FIXED === nothing || (DIRECT_SPLIT && FIRST_DT[1] == :macro)) ||
+    error("RESEACT_TRANS_ALG=$TRANS_ALG needs RESEACT_KEEP_SOLVER=2 and the transport's first-step rule macro")
 const STEP_TRACE = get(ENV, "RESEACT_STEP_TRACE", "")
 (isempty(STEP_TRACE) || DIRECT_SPLIT) || error("RESEACT_STEP_TRACE needs RESEACT_KEEP_SOLVER=2")
 const TRACE_IO = isempty(STEP_TRACE) ? nothing : open(STEP_TRACE, "w")
@@ -690,7 +705,8 @@ while t < T_END - 1e-9
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
         reltols = (RTOL_TRANS, RTOL_CHEM), abstols = (ATOL_T, ATOL_CHEM), tune = CHEM_TUNE,
         refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
-        direct = DIRECT_SPLIT, first_dt = FIRST_DT, chem_norm = CHEM_NORM_ARG, trace = TRACE_IO,
+        direct = DIRECT_SPLIT, first_dt = FIRST_DT, chem_norm = CHEM_NORM_ARG, trans_fixed = TRANS_FIXED,
+        trace = TRACE_IO,
         on_bisect = (a, b) -> (global nbisect += 1;
                                say(@sprintf("    bisecting [%.0f, %.0f]", a, b))))
     # A macro step that did not succeed must NOT be papered over by advancing t:

@@ -462,6 +462,12 @@ chem_alg = CHEM_ALG == "rosenbrock23" ? OrdinaryDiffEqRosenbrock.Rosenbrock23(au
            error("RESEACT_CHEM_ALG must be rosenbrock23 or trbdf2, got $CHEM_ALG")
 say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: SSPRK43, adaptive")
 inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
+# RESEACT_KEEP_SOLVER=1: the splitting problem and both solvers are built once and re-initialised for every macro
+# step (op_split.jl, `kept_split`), instead of being built anew 288 times a simulated day. Default 0 = as before.
+const KEEP_SOLVER = get(ENV, "RESEACT_KEEP_SOLVER", "0") == "1"
+const KEPT = KEEP_SOLVER ? Ref{Any}(nothing) : nothing
+say("    solvers: " * (KEEP_SOLVER ? "built once, re-initialised for every macro step (RESEACT_KEEP_SOLVER=1)" :
+                                     "built anew for every macro step"))
 # Forcing refresh at cadence boundaries: rewrite the live buffers in
 # run.merged_param from the discrete providers at time t, then rebuild the derived
 # discrete caches -- the functional equivalent of run.cb's affect!, which the
@@ -520,25 +526,36 @@ const _dB = Float64.(ff.const_arrays["Transport3D.dB"])
 const NLON_ = maximum(c[1] for c in P.cells); const NLAT_ = maximum(c[2] for c in P.cells)
 "w_I3 for the I3 cadence: 3-hourly instantaneous anchored at 00:00Z."
 w_I3(t) = (t - 10800.0 * floor(t / 10800.0)) / 10800.0
-function continuity_drift(u, t)
-    F = run.merged_param[_PSk]          # NATIVE [time, lat, lon], hPa
-    w = w_I3(t)
-    s2i = 0.0; ni = 0; s2w = 0.0; nw = 0; worsti = 0.0; wci = (0, 0, 0)
-    isw(c) = c[1] == 1 || c[1] == NLON_ || c[2] == 1 || c[2] == NLAT_
-    for c in P.cells
-        i, j, k = c
-        ps = 100.0 * ((1 - w) * F[1, SLICE.lat0 + j, SLICE.lon0 + i] +
-                            w * F[2, SLICE.lat0 + j, SLICE.lon0 + i])
+# Each cell's place in the state, its indices and whether it lies on a wall, found ONCE. The check runs after
+# every macro step; with the two dictionary look-ups per cell it used to do inside its loop it cost 0.2 s a step at
+# 143,820 cells (measured 2026-12-11). Same cells in the same order with the same arithmetic: the same numbers.
+const _CD_M = Int[(P.cell_pos[c] - 1) * P.NS + P.base_pos["Transport3D.m"] for c in P.cells]
+const _CD_I = Int[c[1] for c in P.cells]
+const _CD_J = Int[c[2] for c in P.cells]
+const _CD_K = Int[c[3] for c in P.cells]
+const _CD_WALL = Bool[c[1] == 1 || c[1] == NLON_ || c[2] == 1 || c[2] == NLAT_ for c in P.cells]
+function _cd_core(u, F, w::Float64, lat0::Int, lon0::Int)
+    s2i = 0.0; ni = 0; s2w = 0.0; nw = 0; worsti = 0.0; nworst = 0
+    @inbounds for n in eachindex(_CD_M)
+        i = _CD_I[n]; j = _CD_J[n]; k = _CD_K[n]
+        ps = 100.0 * ((1 - w) * F[1, lat0 + j, lon0 + i] +
+                            w * F[2, lat0 + j, lon0 + i])
         dp = _dA[k] + _dB[k] * ps
-        mv = u[(P.cell_pos[c] - 1) * P.NS + P.base_pos["Transport3D.m"]]
+        mv = u[_CD_M[n]]
         r = (mv - dp) / dp
-        if isw(c)
+        if _CD_WALL[n]
             s2w += r * r; nw += 1
         else
             s2i += r * r; ni += 1
-            abs(r) > abs(worsti) && (worsti = r; wci = c)
+            abs(r) > abs(worsti) && (worsti = r; nworst = n)
         end
     end
+    return s2i, ni, s2w, nw, worsti, nworst
+end
+function continuity_drift(u, t)
+    F = run.merged_param[_PSk]          # NATIVE [time, lat, lon], hPa
+    s2i, ni, s2w, nw, worsti, nworst = _cd_core(u, F, Float64(w_I3(t)), Int(SLICE.lat0), Int(SLICE.lon0))
+    wci = nworst == 0 ? (0, 0, 0) : (_CD_I[nworst], _CD_J[nworst], _CD_K[nworst])
     return (rms_int = sqrt(s2i / max(ni, 1)), rms_wall = sqrt(s2w / max(nw, 1)),
             worst_int = worsti, cell_int = wci)
 end
@@ -575,7 +592,7 @@ while t < T_END - 1e-9
     res = lie_trotter_solve_bisect(f_trans_run!, fc, u, (t, tnext), run.p, inner_algs;
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
         reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL),
-        refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true,
+        refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
         on_bisect = (a, b) -> (global nbisect += 1;
                                say(@sprintf("    bisecting [%.0f, %.0f]", a, b))))
     # A macro step that did not succeed must NOT be papered over by advancing t:

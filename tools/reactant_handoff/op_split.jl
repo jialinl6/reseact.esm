@@ -166,6 +166,85 @@ end
 _ltg_ok(r) = r.retcode == SciMLBase.ReturnCode.Success ||
              r.retcode == SciMLBase.ReturnCode.Default
 
+# --------------------------------------------------------------------------- #
+# The same macro step on solvers that are KEPT between macro steps.
+#
+# `lie_trotter_solve` builds the splitting problem and both inner solvers anew at
+# every call, and a runner that calls it once per macro step pays that 288 times a
+# simulated day: at 143,820 cells it is 0.6 s and about 1.2 GB of fresh arrays per
+# call (the block Jacobian and W alone are 194 MB each), measured 2026-12-11.
+# `kept_split` builds them ONCE; `kept_split_step!` re-initialises them for the next
+# macro step with the package's own `reinit!` -- the state, the time, and the first
+# trial step of the inner solvers set to the macro step exactly as a fresh `init`
+# with `dt = macro_dt` sets it -- and then steps as `lie_trotter_solve` does. The
+# numbers are meant to be the same as with fresh solvers; that is checked by
+# comparing whole runs, not assumed.
+# --------------------------------------------------------------------------- #
+mutable struct KeptSplit{I}
+    integ::I
+    ubuf::Vector{Float64}        # the end state handed back (the integrator's own `u` is reused)
+end
+
+"""
+    kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt, reltols, abstols) -> KeptSplit
+
+Build the Lie-Trotter problem and its two inner solvers once, as `lie_trotter_solve` does at every call.
+"""
+function kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt::Real,
+                    reltols = nothing, abstols = nothing)
+    N   = length(u0)
+    idx = Base.OneTo(N)
+    gsf = OS.GenericSplitFunction(
+        (SciMLBase.ODEFunction(f_trans!), fc), (idx, idx))
+    t0 = Float64(t0)
+    prob = OS.OperatorSplittingProblem(gsf, collect(float(u0)), (t0, t0 + Float64(macro_dt)), (p, p))
+    integ = SciMLBase.init(prob, OS.LieTrotterGodunov(inner_algs); dt = Float64(macro_dt),
+                           adaptive = true, verbose = false)          # as in lie_trotter_solve
+    for (i, ch) in enumerate(integ.child_subintegrators)
+        reltols === nothing || (ch.opts.reltol = reltols[i])
+        abstols === nothing || (ch.opts.abstol = abstols[i])
+    end
+    return KeptSplit(integ, collect(float(u0)))
+end
+
+"""
+    kept_split_step!(ks, u0, tspan; refresh, forcing_tstops, clamp_nonneg)
+
+One call of `lie_trotter_solve` over `tspan` (one macro step) on the kept solvers. Returns the same NamedTuple;
+its `u` is `ks.ubuf` (valid until the next call) when the step succeeded, a copy of the failed state otherwise,
+so a failed attempt never overwrites the state it started from.
+"""
+function kept_split_step!(ks::KeptSplit, u0, tspan;
+                          refresh = (_t -> nothing), forcing_tstops = Float64[],
+                          clamp_nonneg::Bool = true)
+    integ = ks.integ
+    t0 = Float64(tspan[1]); tf = Float64(tspan[2])
+    SciMLBase.reinit!(integ, u0; t0 = t0, tf = tf, dt = tf - t0)
+    subT, subC = integ.child_subintegrators
+    a0T = Int(subT.stats.naccept); r0T = Int(subT.stats.nreject)
+    a0C = Int(subC.stats.naccept); r0C = Int(subC.stats.nreject)
+    fstops = Set(round(t; digits = 6) for t in forcing_tstops if t0 + 1e-6 < t <= tf + 1e-6)
+    stops  = sort!(unique!(vcat(collect(fstops), Float64[tf])))
+    tcur = t0
+    nmacro = 0
+    for tnext in stops
+        tnext <= tcur + 1e-9 && continue
+        step!(integ, tnext - tcur, true)
+        clamp_nonneg && (integ.u .= max.(integ.u, 0.0))          # as in lie_trotter_solve
+        tcur = integ.t
+        nmacro += 1
+        round(tcur; digits = 6) in fstops && refresh(tcur)
+    end
+    rc = integ.sol.retcode
+    ok = rc == SciMLBase.ReturnCode.Success || rc == SciMLBase.ReturnCode.Default
+    ok && copyto!(ks.ubuf, integ.u)
+    return (; u = ok ? ks.ubuf : copy(integ.u),
+            retcode = rc,
+            naT = Int(subT.stats.naccept) - a0T, nrT = Int(subT.stats.nreject) - r0T,
+            naC = Int(subC.stats.naccept) - a0C, nrC = Int(subC.stats.nreject) - r0C,
+            nmacro = nmacro)
+end
+
 """
     lie_trotter_solve_bisect(f_trans!, fc, u0, tspan, p, inner_algs;
                              macro_dt, min_macro_dt = 9.0, kwargs...)
@@ -218,10 +297,23 @@ fix that makes all of this unnecessary (HELPERS.md §3).
 """
 function lie_trotter_solve_bisect(f_trans!, fc, u0, tspan, p, inner_algs;
                                   macro_dt, min_macro_dt::Real = 9.0,
-                                  on_bisect = (_t0, _tf) -> nothing, kwargs...)
+                                  on_bisect = (_t0, _tf) -> nothing,
+                                  keep::Union{Nothing,Base.RefValue{Any}} = nothing, kwargs...)
     t0 = Float64(tspan[1]); tf = Float64(tspan[2])
-    r = lie_trotter_solve(f_trans!, fc, u0, (t0, tf), p, inner_algs;
-                          macro_dt = macro_dt, kwargs...)
+    # `keep` (a `Ref{Any}(nothing)` the caller holds for the whole run): the FIRST attempt of the step runs on
+    # solvers kept between calls (built at the first call, `kept_split`). A failed attempt is retried over two
+    # halves on fresh solvers exactly as before: the recursive calls below pass no `keep`.
+    if keep === nothing
+        r = lie_trotter_solve(f_trans!, fc, u0, (t0, tf), p, inner_algs;
+                              macro_dt = macro_dt, kwargs...)
+    else
+        keep[] === nothing && (keep[] = kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt,
+            reltols = get(kwargs, :reltols, nothing), abstols = get(kwargs, :abstols, nothing)))
+        r = kept_split_step!(keep[], u0, (t0, tf);
+            refresh = get(kwargs, :refresh, (_t -> nothing)),
+            forcing_tstops = get(kwargs, :forcing_tstops, Float64[]),
+            clamp_nonneg = get(kwargs, :clamp_nonneg, true))
+    end
     (_ltg_ok(r) || (tf - t0) <= min_macro_dt + 1e-9) && return r
     tm = 0.5 * (t0 + tf)
     on_bisect(t0, tf)

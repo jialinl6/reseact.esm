@@ -545,6 +545,19 @@ const CHEM_TUNE = CHEM_CONTROL == "damped" ? nothing : function (children)
 end
 say("    chemistry step-size rule: " * (CHEM_CONTROL == "damped" ? "the library's PI default (RESEACT_CHEM_CONTROL=damped)" :
                                         "0.9 / err^(1/3) (RESEACT_CHEM_CONTROL=standard)"))
+# RESEACT_CHEM_NORM (with RESEACT_KEEP_SOLVER=2 only): what "the error is within tolerance" means for a chemistry
+# step. domain (default, as before) = the solver library's norm: one root mean square over all states of all
+# cells, so a step passes when the error is within tolerance on average over the domain. cell = the largest of
+# the cells' own root-mean-square errors (op_split.jl, `CellNorm`): a step passes only when every cell is within
+# tolerance, which is what the MTK paper version and KPP guarantee by solving each cell on its own.
+# domain_own = the library's norm on a chemistry solver built by the runner the way `cell` builds it: the same
+# numbers as domain, kept as the check of that build.
+const CHEM_NORM = lowercase(get(ENV, "RESEACT_CHEM_NORM", "domain"))
+CHEM_NORM in ("domain", "domain_own", "cell") || error("RESEACT_CHEM_NORM must be domain, domain_own or cell, got $CHEM_NORM")
+(CHEM_NORM == "domain" || DIRECT_SPLIT) || error("RESEACT_CHEM_NORM=$CHEM_NORM needs RESEACT_KEEP_SOLVER=2")
+const CHEM_NORM_ARG = CHEM_NORM == "domain" ? nothing : CHEM_NORM == "domain_own" ? :default : OpSplit.CellNorm(P.NS)
+say("    chemistry error norm: " * (CHEM_NORM == "cell" ? "the largest of the cells' own root-mean-square errors (RESEACT_CHEM_NORM=cell)" :
+                                    "one root mean square over all cells (RESEACT_CHEM_NORM=$CHEM_NORM)"))
 # Forcing refresh at cadence boundaries: rewrite the live buffers in
 # run.merged_param from the discrete providers at time t, then rebuild the derived
 # discrete caches -- the functional equivalent of run.cb's affect!, which the
@@ -671,7 +684,7 @@ while t < T_END - 1e-9
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
         reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL_CHEM), tune = CHEM_TUNE,
         refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
-        direct = DIRECT_SPLIT, first_dt = FIRST_DT, trace = TRACE_IO,
+        direct = DIRECT_SPLIT, first_dt = FIRST_DT, chem_norm = CHEM_NORM_ARG, trace = TRACE_IO,
         on_bisect = (a, b) -> (global nbisect += 1;
                                say(@sprintf("    bisecting [%.0f, %.0f]", a, b))))
     # A macro step that did not succeed must NOT be papered over by advancing t:

@@ -213,6 +213,12 @@ const RTOL, ATOL, ATOL_T = 1e-4, 1e-9, 1e-6
 # so nothing changes when it is unset). GEOS-Chem's own chemistry runs at 1e-2
 # (fullchem_mod.F90: RTOL = 1e-2 * KppTolScale). The transport half keeps RTOL.
 const RTOL_CHEM = parse(Float64, get(ENV, "RESEACT_RTOL_CHEM", string(RTOL)))
+# RESEACT_RTOL_TRANS: relative tolerance of the transport half (default = RTOL = 1e-4, so nothing changes when
+# it is unset). The transport's adaptive solver takes more than one step per 300 s macro step, and rejects
+# steps, where a whole 300 s step misses this tolerance (0.5 x 0.625 in July: 1.5 steps and 0.4 rejections per
+# macro step, four right-hand-side calls each). The MTK paper version steps its transport once per macro step
+# with no error control at all.
+const RTOL_TRANS = parse(Float64, get(ENV, "RESEACT_RTOL_TRANS", string(RTOL)))
 # RESEACT_ATOL_CHEM: absolute tolerance of the chemistry half, in the species' own unit (ppb). Default = ATOL
 # (1e-9), so nothing changes when it is unset. The MTK paper version passes no absolute tolerance to its
 # chemistry solver, which then takes the solver library's default, 1e-6; GEOS-Chem's is 1e-2 molec/cm3, which
@@ -356,8 +362,8 @@ jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = Ma
 say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
                              JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
                                                 "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
-say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM, RESEACT_ATOL_CHEM); transport rtol %.1e atol %.1e",
-    RTOL_CHEM, ATOL_CHEM, RTOL, ATOL_T))
+say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM, RESEACT_ATOL_CHEM); transport rtol %.1e (RESEACT_RTOL_TRANS) atol %.1e",
+    RTOL_CHEM, ATOL_CHEM, RTOL_TRANS, ATOL_T))
 # RESEACT_SEED_NC: the states a seed file names start from it (tools/seed_state.jl). Done HERE, on the state in
 # the model's own order and before the air mass m(0) is set from the surface pressure below, so the air mass and
 # every state the file does not name start as usual. Not together with a restart.
@@ -682,7 +688,7 @@ while t < T_END - 1e-9
     TFORCE[] = t + (tnext - t) / 2
     res = lie_trotter_solve_bisect(f_trans_run!, fc, u, (t, tnext), run.p, inner_algs;
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
-        reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL_CHEM), tune = CHEM_TUNE,
+        reltols = (RTOL_TRANS, RTOL_CHEM), abstols = (ATOL_T, ATOL_CHEM), tune = CHEM_TUNE,
         refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
         direct = DIRECT_SPLIT, first_dt = FIRST_DT, chem_norm = CHEM_NORM_ARG, trace = TRACE_IO,
         on_bisect = (a, b) -> (global nbisect += 1;

@@ -102,7 +102,7 @@ function lie_trotter_solve(f_trans!, fc, u0, tspan, p, inner_algs;
                            reltols = nothing, abstols = nothing,
                            refresh = (_t -> nothing),
                            forcing_tstops = Float64[],
-                           clamp_nonneg::Bool = true)
+                           clamp_nonneg::Bool = true, tune = nothing)
     N   = length(u0)
     idx = Base.OneTo(N)                          # both operators see the full state
     gsf = OS.GenericSplitFunction(
@@ -118,6 +118,9 @@ function lie_trotter_solve(f_trans!, fc, u0, tspan, p, inner_algs;
         reltols === nothing || (ch.opts.reltol = reltols[i])
         abstols === nothing || (ch.opts.abstol = abstols[i])
     end
+    # `tune(children)`: the caller's further settings of the inner solvers (e.g. their step-size control),
+    # applied to every build alike: fresh, kept, and the fresh ones of a bisected retry.
+    tune === nothing || tune(integ.child_subintegrators)
 
     # Stop grid: macro-dt lattice ∪ forcing cadence boundaries, then the window end.
     # Stopping AT each cadence boundary lets `refresh` swap the forcing so it is
@@ -191,7 +194,7 @@ end
 Build the Lie-Trotter problem and its two inner solvers once, as `lie_trotter_solve` does at every call.
 """
 function kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt::Real,
-                    reltols = nothing, abstols = nothing)
+                    reltols = nothing, abstols = nothing, tune = nothing)
     N   = length(u0)
     idx = Base.OneTo(N)
     gsf = OS.GenericSplitFunction(
@@ -204,6 +207,7 @@ function kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt::Real,
         reltols === nothing || (ch.opts.reltol = reltols[i])
         abstols === nothing || (ch.opts.abstol = abstols[i])
     end
+    tune === nothing || tune(integ.child_subintegrators)
     return KeptSplit(integ, collect(float(u0)))
 end
 
@@ -251,20 +255,25 @@ end
 # For two plain ODE solvers the package's Lie-Trotter step is, per solver: copy the state into the solver and
 # mark it modified (its "forward sync"), `step!(solver, dt, true)`, copy the state back. `direct_split` takes
 # the two solvers the package builds (so they are built exactly as before) and does those three things itself.
-# What that buys is the choice of the FIRST TRIAL STEP of each solver in a macro step (`first_dt`):
+# What that buys is the choice of the FIRST TRIAL STEP of each solver in a macro step (`first_dt`, one rule
+# for the transport solver and one for the chemistry solver):
 #
 #   :macro  the whole macro step, with the solver re-initialised, as a fresh build does. This is the old
 #           behaviour (measured 2026-12-11: about half of all chemistry attempts are then rejected, because
-#           every macro step begins by trying 300 s).
-#   :last   the solvers are NOT re-initialised: each goes on from the step size its controller proposed when
+#           every macro step begins by trying 300 s; for the transport it is the right rule wherever a whole
+#           macro step is usually accepted).
+#   :last   the solver is NOT re-initialised: it goes on from the step size its controller proposed when
 #           the previous macro step ended (what GEOS-Chem does with KPP: the last predicted step is kept per
 #           grid cell and is the next call's starting step).
 #   :first  as :last, but the first trial step is what the controller proposed after the FIRST accepted step
 #           of the previous macro step: every macro step starts from a freshly transported state, so the
 #           start of the previous one is the nearer guide than its end.
+#   :auto   as :last, but the first trial step is the solver library's automatic first step, computed from
+#           the state the macro step starts from (two right-hand-side calls; what the MTK paper version does
+#           for every cell at every macro step).
 #
-# Under :last and :first the solvers' step counters run on, so the inner solvers' own limit on the number of
-# steps (`maxiters`, 1e5 by default: about two weeks of 300 s steps) is lifted.
+# Under every rule but :macro the solver's step counter runs on, so its own limit on the number of steps
+# (`maxiters`, 1e5 by default: about two weeks of 300 s steps) is lifted.
 # --------------------------------------------------------------------------- #
 mutable struct DirectSplit{IT, IC}
     it::IT                        # transport solver
@@ -272,7 +281,8 @@ mutable struct DirectSplit{IT, IC}
     ubuf::Vector{Float64}         # the end state handed back
     tst::Any                      # the package integrator's stop and save settings: passed on when re-initialising
     sav::Any
-    first_dt::Symbol
+    ruleT::Symbol                 # the first-trial-step rule of the transport solver and of the chemistry solver
+    ruleC::Symbol
     memT::Float64                 # :first -- what each controller proposed after its first accepted step of the
     memC::Float64                 #           previous macro step (0 = no macro step done yet)
     trace::Union{Nothing, IO}     # one line per accepted inner step, when given
@@ -284,15 +294,17 @@ end
 Build the two inner solvers as `kept_split` does (through the package) and keep them for `direct_split_step!`.
 """
 function direct_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt::Real, reltols = nothing, abstols = nothing,
-                      first_dt::Symbol = :macro, trace::Union{Nothing, IO} = nothing)
-    first_dt in (:macro, :last, :first) || error("first_dt must be :macro, :last or :first, got $first_dt")
-    ks = kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt, reltols = reltols, abstols = abstols)
+                      first_dt::Tuple{Symbol, Symbol} = (:macro, :macro), tune = nothing,
+                      trace::Union{Nothing, IO} = nothing)
+    all(r -> r in (:macro, :last, :first, :auto), first_dt) ||
+        error("first_dt: each rule must be :macro, :last, :first or :auto, got $first_dt")
+    ks = kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt, reltols = reltols, abstols = abstols,
+                    tune = tune)
     it, ic = ks.integ.child_subintegrators
-    if first_dt != :macro
-        it.opts.maxiters = typemax(Int); ic.opts.maxiters = typemax(Int)
-    end
+    first_dt[1] == :macro || (it.opts.maxiters = typemax(Int))
+    first_dt[2] == :macro || (ic.opts.maxiters = typemax(Int))
     trace === nothing || println(trace, "macro_t0,solver,t,dt,rejected_before,eest,proposed_next")
-    return DirectSplit(it, ic, ks.ubuf, ks.integ._tstops, ks.integ._saveat, first_dt, 0.0, 0.0, trace)
+    return DirectSplit(it, ic, ks.ubuf, ks.integ._tstops, ks.integ._saveat, first_dt[1], first_dt[2], 0.0, 0.0, trace)
 end
 
 _direct_ok(ch) = ch.sol.retcode == SciMLBase.ReturnCode.Success || ch.sol.retcode == SciMLBase.ReturnCode.Default
@@ -310,7 +322,8 @@ function _direct_restart!(ch, t0::Float64, tf::Float64, tst, sav)
 end
 
 # One inner solver over [tcur, tcur + d] from the state `src`; its end state is `ch.u`. `dt0 > 0`: the first
-# trial step. Returns (ok, what the controller proposed after the first accepted step).
+# trial step; `dt0 < 0`: the library's automatic first step from the state just copied in.
+# Returns (ok, what the controller proposed after the first accepted step).
 function _direct_half!(ch, src::Vector{Float64}, tcur::Float64, d::Float64, dt0::Float64,
                        trace, tag::Char, t0macro::Float64)
     ch.u === src || copyto!(ch.u, src)                       # the package's forward sync ...
@@ -321,7 +334,11 @@ function _direct_half!(ch, src::Vector{Float64}, tcur::Float64, d::Float64, dt0:
         SciMLBase.u_modified!(ch, true)
     end
     abs(ch.t - tcur) <= 1e-6 || error("direct_split: inner solver at t=$(ch.t), macro step at t=$tcur")
-    dt0 > 0 && SciMLBase.set_proposed_dt!(ch, min(dt0, d))
+    if dt0 > 0
+        SciMLBase.set_proposed_dt!(ch, min(dt0, d))
+    elseif dt0 < 0
+        SciMLBase.auto_dt_reset!(ch)                         # sets the step and the proposed step
+    end
     next_t = ch.t + d                                        # ... and `step!(child, d, true)`, one accepted
     SciMLBase.add_tstop!(ch, next_t)                         # step at a time
     prop = 0.0; isfirst = true
@@ -348,10 +365,8 @@ function direct_split_step!(ds::DirectSplit, u0, tspan;
                             clamp_nonneg::Bool = true)
     it = ds.it; ic = ds.ic
     t0 = Float64(tspan[1]); tf = Float64(tspan[2])
-    if ds.first_dt == :macro
-        _direct_restart!(it, t0, tf, ds.tst, ds.sav)
-        _direct_restart!(ic, t0, tf, ds.tst, ds.sav)
-    end
+    ds.ruleT == :macro && _direct_restart!(it, t0, tf, ds.tst, ds.sav)
+    ds.ruleC == :macro && _direct_restart!(ic, t0, tf, ds.tst, ds.sav)
     a0T = Int(it.stats.naccept); r0T = Int(it.stats.nreject)
     a0C = Int(ic.stats.naccept); r0C = Int(ic.stats.nreject)
     fstops = Set(round(t; digits = 6) for t in forcing_tstops if t0 + 1e-6 < t <= tf + 1e-6)
@@ -363,10 +378,12 @@ function direct_split_step!(ds::DirectSplit, u0, tspan;
     for tnext in stops
         tnext <= tcur + 1e-9 && continue
         d = tnext - tcur
-        head = nmacro == 0 && ds.first_dt == :first
-        ok, pT = _direct_half!(it, src, tcur, d, head ? ds.memT : 0.0, ds.trace, 'T', t0)
+        head = nmacro == 0                                       # the rules act at the start of the macro step
+        dT = !head ? 0.0 : ds.ruleT == :first ? ds.memT : ds.ruleT == :auto ? -1.0 : 0.0
+        dC = !head ? 0.0 : ds.ruleC == :first ? ds.memC : ds.ruleC == :auto ? -1.0 : 0.0
+        ok, pT = _direct_half!(it, src, tcur, d, dT, ds.trace, 'T', t0)
         ok || break
-        ok, pC = _direct_half!(ic, it.u, tcur, d, head ? ds.memC : 0.0, ds.trace, 'C', t0)
+        ok, pC = _direct_half!(ic, it.u, tcur, d, dC, ds.trace, 'C', t0)
         ok || break
         if nmacro == 0
             ds.memT = pT; ds.memC = pC
@@ -439,7 +456,7 @@ function lie_trotter_solve_bisect(f_trans!, fc, u0, tspan, p, inner_algs;
                                   macro_dt, min_macro_dt::Real = 9.0,
                                   on_bisect = (_t0, _tf) -> nothing,
                                   keep::Union{Nothing,Base.RefValue{Any}} = nothing,
-                                  direct::Bool = false, first_dt::Symbol = :macro,
+                                  direct::Bool = false, first_dt::Tuple{Symbol, Symbol} = (:macro, :macro),
                                   trace::Union{Nothing, IO} = nothing, kwargs...)
     t0 = Float64(tspan[1]); tf = Float64(tspan[2])
     # `keep` (a `Ref{Any}(nothing)` the caller holds for the whole run): the FIRST attempt of the step runs on
@@ -453,7 +470,7 @@ function lie_trotter_solve_bisect(f_trans!, fc, u0, tspan, p, inner_algs;
     elseif direct
         keep[] === nothing && (keep[] = direct_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt,
             reltols = get(kwargs, :reltols, nothing), abstols = get(kwargs, :abstols, nothing),
-            first_dt = first_dt, trace = trace))
+            tune = get(kwargs, :tune, nothing), first_dt = first_dt, trace = trace))
         r = direct_split_step!(keep[], u0, (t0, tf);
             refresh = get(kwargs, :refresh, (_t -> nothing)),
             forcing_tstops = get(kwargs, :forcing_tstops, Float64[]),
@@ -461,7 +478,8 @@ function lie_trotter_solve_bisect(f_trans!, fc, u0, tspan, p, inner_algs;
         _ltg_ok(r) || (keep[] = nothing)
     else
         keep[] === nothing && (keep[] = kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt,
-            reltols = get(kwargs, :reltols, nothing), abstols = get(kwargs, :abstols, nothing)))
+            reltols = get(kwargs, :reltols, nothing), abstols = get(kwargs, :abstols, nothing),
+            tune = get(kwargs, :tune, nothing)))
         r = kept_split_step!(keep[], u0, (t0, tf);
             refresh = get(kwargs, :refresh, (_t -> nothing)),
             forcing_tstops = get(kwargs, :forcing_tstops, Float64[]),

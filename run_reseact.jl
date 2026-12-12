@@ -213,12 +213,44 @@ const RTOL, ATOL, ATOL_T = 1e-4, 1e-9, 1e-6
 # so nothing changes when it is unset). GEOS-Chem's own chemistry runs at 1e-2
 # (fullchem_mod.F90: RTOL = 1e-2 * KppTolScale). The transport half keeps RTOL.
 const RTOL_CHEM = parse(Float64, get(ENV, "RESEACT_RTOL_CHEM", string(RTOL)))
+# RESEACT_ATOL_CHEM: absolute tolerance of the chemistry half, in the species' own unit (ppb). Default = ATOL
+# (1e-9), so nothing changes when it is unset. The MTK paper version passes no absolute tolerance to its
+# chemistry solver, which then takes the solver library's default, 1e-6; GEOS-Chem's is 1e-2 molec/cm3, which
+# is far below either, so there the relative tolerance decides everywhere.
+const ATOL_CHEM = parse(Float64, get(ENV, "RESEACT_ATOL_CHEM", string(ATOL)))
 # GENERIC LU, not LUFactorization: on the BlockDiagonal W, LUFactorization calls
 # the non-mutating lu(W), which copies every cell's block into a fresh result one
 # block at a time; GenericLUFactorization reaches EarthSciMLBase's fused
 # generic_lufact!, which factors the blocks in place, threaded. Same step counts,
 # digest equal to round-off, 16% off the CONUS time loop.
 const LU = LinearSolve.GenericLUFactorization()
+# RESEACT_W_BUILD: how the chemistry method builds its matrix W = J - I/(g dt) from the Jacobian, once per attempt.
+# generic (default, as before) = the solver library's own routine: a plain copy of J into W (194 MB at 143,820
+# cells) and then the diagonal, both on one thread. threaded = the same two things in one pass over the cells'
+# blocks on Polyester's worker pool. Same arithmetic per entry, so the same numbers.
+const W_BUILD = lowercase(get(ENV, "RESEACT_W_BUILD", "generic"))
+W_BUILD in ("generic", "threaded") || error("RESEACT_W_BUILD must be generic or threaded, got $W_BUILD")
+if W_BUILD == "threaded"
+    POLYESTER_OK || error("RESEACT_W_BUILD=threaded needs Polyester")
+    @eval function OrdinaryDiffEqRosenbrock.OrdinaryDiffEqDifferentiation.jacobian2W!(
+            W::BlockDiagonal{T, Array{T, 3}}, mass_matrix::UniformScaling, dtgamma::Number,
+            J::BlockDiagonal{T, Array{T, 3}})::Nothing where {T}
+        Wd = W.data; Jd = J.data
+        size(Wd) == size(Jd) || throw(DimensionMismatch("jacobian2W!: W and J differ in size"))
+        n = W.n; nn = n * n
+        λ = -mass_matrix.λ; invdtgamma = inv(dtgamma)       # as the library: W[i, i] = muladd(λ, 1/(g dt), J[i, i])
+        Polyester.@batch for b in 1:size(Wd, 3)
+            off = (b - 1) * nn
+            @inbounds @simd for k in (off + 1):(off + nn)
+                Wd[k] = Jd[k]
+            end
+            @inbounds for i in 1:n
+                Wd[i, i, b] = muladd(λ, invdtgamma, Jd[i, i, b])
+            end
+        end
+        return nothing
+    end
+end
 
 # FastJX's solar chain (NOAA Spencer, as GasChem's FastJX), mirrored here ONLY to
 # label the output rows with the sun angle the run is seeing (FastJX's cosSZA is
@@ -324,8 +356,8 @@ jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = Ma
 say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
                              JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
                                                 "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
-say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM); transport rtol %.1e atol %.1e",
-    RTOL_CHEM, ATOL, RTOL, ATOL_T))
+say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM, RESEACT_ATOL_CHEM); transport rtol %.1e atol %.1e",
+    RTOL_CHEM, ATOL_CHEM, RTOL, ATOL_T))
 # RESEACT_SEED_NC: the states a seed file names start from it (tools/seed_state.jl). Done HERE, on the state in
 # the model's own order and before the air mass m(0) is set from the surface pressure below, so the air mass and
 # every state the file does not name start as usual. Not together with a restart.
@@ -461,23 +493,31 @@ chem_alg = CHEM_ALG == "rosenbrock23" ? OrdinaryDiffEqRosenbrock.Rosenbrock23(au
            CHEM_ALG == "trbdf2"       ? OrdinaryDiffEqSDIRK.TRBDF2(autodiff = false, linsolve = LU) :
            error("RESEACT_CHEM_ALG must be rosenbrock23 or trbdf2, got $CHEM_ALG")
 say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: SSPRK43, adaptive")
+say("    chemistry W = J - I/(g dt): " * (W_BUILD == "threaded" ? "built in one threaded pass over the blocks (RESEACT_W_BUILD=threaded)" :
+                                                              "built by the solver library, one thread (RESEACT_W_BUILD=generic)"))
 inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
 # RESEACT_KEEP_SOLVER: 0 (default, as before) = the splitting problem and both solvers are built anew for every
 # macro step, 288 times a simulated day. 1 = built once and re-initialised through the splitting package for every
 # macro step (op_split.jl, `kept_split`). 2 = built once and the two inner solvers driven directly (`direct_split`),
 # which is what makes the first trial step of a macro step a choice:
-# RESEACT_FIRST_DT (with 2 only): macro (default) = each macro step restarts both solvers and first tries the
-# whole macro step, as a fresh build does; last = the solvers go on from the step size proposed when the previous
-# macro step ended (as GEOS-Chem keeps KPP's last step per cell); first = they start from what was proposed after
-# the first accepted step of the previous macro step.
+# RESEACT_FIRST_DT (with 2 only): the first trial step of a macro step, one rule for both solvers or two as
+# "<transport>,<chemistry>". macro (default) = the solver is restarted and first tries the whole macro step, as
+# a fresh build does; last = it goes on from the step size proposed when the previous macro step ended (as
+# GEOS-Chem keeps KPP's last step per cell); first = it starts from what was proposed after the first accepted
+# step of the previous macro step; auto = the solver library's automatic first step from the state the macro
+# step starts from (as the MTK paper version does per cell).
 # RESEACT_STEP_TRACE=<file> (with 2 only): one line per accepted inner step (size, rejected attempts before it).
 const KEEP_MODE = get(ENV, "RESEACT_KEEP_SOLVER", "0")
 KEEP_MODE in ("0", "1", "2") || error("RESEACT_KEEP_SOLVER must be 0, 1 or 2, got $KEEP_MODE")
 const KEEP_SOLVER = KEEP_MODE != "0"
 const DIRECT_SPLIT = KEEP_MODE == "2"
-const FIRST_DT = Symbol(lowercase(get(ENV, "RESEACT_FIRST_DT", "macro")))
-FIRST_DT in (:macro, :last, :first) || error("RESEACT_FIRST_DT must be macro, last or first, got $FIRST_DT")
-(FIRST_DT == :macro || DIRECT_SPLIT) || error("RESEACT_FIRST_DT=$FIRST_DT needs RESEACT_KEEP_SOLVER=2")
+const FIRST_DT = let w = Symbol.(strip.(split(lowercase(get(ENV, "RESEACT_FIRST_DT", "macro")), ',')))
+    length(w) in (1, 2) && all(r -> r in (:macro, :last, :first, :auto), w) ||
+        error("RESEACT_FIRST_DT must be macro, last, first or auto, or two of them as <transport>,<chemistry>; got " *
+              get(ENV, "RESEACT_FIRST_DT", "macro"))
+    (w[1], w[end])
+end
+(FIRST_DT == (:macro, :macro) || DIRECT_SPLIT) || error("RESEACT_FIRST_DT=$(join(FIRST_DT, ',')) needs RESEACT_KEEP_SOLVER=2")
 const STEP_TRACE = get(ENV, "RESEACT_STEP_TRACE", "")
 (isempty(STEP_TRACE) || DIRECT_SPLIT) || error("RESEACT_STEP_TRACE needs RESEACT_KEEP_SOLVER=2")
 const TRACE_IO = isempty(STEP_TRACE) ? nothing : open(STEP_TRACE, "w")
@@ -485,10 +525,26 @@ const KEPT = KEEP_SOLVER ? Ref{Any}(nothing) : nothing
 say("    solvers: " * (KEEP_MODE == "0" ? "built anew for every macro step" :
                        KEEP_MODE == "1" ? "built once, re-initialised for every macro step (RESEACT_KEEP_SOLVER=1)" :
                        "built once, the two inner solvers driven directly (RESEACT_KEEP_SOLVER=2); first trial " *
-                       "step of a macro step: " *
-                       (FIRST_DT == :macro ? "the macro step, solvers restarted (RESEACT_FIRST_DT=macro)" :
-                        FIRST_DT == :last  ? "the step proposed when the previous macro step ended (RESEACT_FIRST_DT=last)" :
-                                             "the step proposed after the first accepted step of the previous macro step (RESEACT_FIRST_DT=first)")))
+                       "step of a macro step (RESEACT_FIRST_DT; macro = the macro step, solver restarted; last = " *
+                       "proposed when the previous macro step ended; first = proposed after its first accepted " *
+                       "step; auto = the library's automatic first step): transport $(FIRST_DT[1]), chemistry $(FIRST_DT[2])"))
+# RESEACT_CHEM_CONTROL: the chemistry solver's step-size rule after each attempt. damped (default, as before) =
+# the solver library's default for this method, a PI rule: factor = 0.9 / (err^0.35 / err_prev^0.2), which grows
+# the step only as err^-0.15 once the error is steady. standard = factor = 0.9 / err^(1/3), the textbook rule
+# for a third-order error estimate (KPP in GEOS-Chem: FacSafe / Err^(1/ELO)). Both keep the library's limits
+# (at most 10 times larger, at most 5 times smaller per step). Rosenbrock23 only.
+const CHEM_CONTROL = lowercase(get(ENV, "RESEACT_CHEM_CONTROL", "damped"))
+CHEM_CONTROL in ("damped", "standard") || error("RESEACT_CHEM_CONTROL must be damped or standard, got $CHEM_CONTROL")
+(CHEM_CONTROL == "damped" || CHEM_ALG == "rosenbrock23") || error("RESEACT_CHEM_CONTROL=standard is set up for rosenbrock23 only")
+const CHEM_TUNE = CHEM_CONTROL == "damped" ? nothing : function (children)
+    c = children[2].opts.controller
+    c isa OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.PIController ||
+        error("RESEACT_CHEM_CONTROL=standard: the chemistry solver's controller is a $(typeof(c)), not the PI rule")
+    c.beta1 = oftype(c.beta1, 1 / 3); c.beta2 = zero(c.beta2)
+    return nothing
+end
+say("    chemistry step-size rule: " * (CHEM_CONTROL == "damped" ? "the library's PI default (RESEACT_CHEM_CONTROL=damped)" :
+                                        "0.9 / err^(1/3) (RESEACT_CHEM_CONTROL=standard)"))
 # Forcing refresh at cadence boundaries: rewrite the live buffers in
 # run.merged_param from the discrete providers at time t, then rebuild the derived
 # discrete caches -- the functional equivalent of run.cb's affect!, which the
@@ -613,7 +669,7 @@ while t < T_END - 1e-9
     TFORCE[] = t + (tnext - t) / 2
     res = lie_trotter_solve_bisect(f_trans_run!, fc, u, (t, tnext), run.p, inner_algs;
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
-        reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL),
+        reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL_CHEM), tune = CHEM_TUNE,
         refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
         direct = DIRECT_SPLIT, first_dt = FIRST_DT, trace = TRACE_IO,
         on_bisect = (a, b) -> (global nbisect += 1;

@@ -122,7 +122,7 @@ Pkg.activate(get(ENV, "RESEACT_RUN_ENV", joinpath(REPO, "run-model-jl")); io = d
 # paying a fixed compile to keep the kernel count grid-independent is the whole
 # point of the merge. ESS_KERNEL_CLASS_MERGE_DISABLE=1 forces the old behaviour.
 using SciMLBase, DiffEqCallbacks
-import OrdinaryDiffEqRosenbrock, OrdinaryDiffEqSSPRK
+import OrdinaryDiffEqRosenbrock, OrdinaryDiffEqSSPRK, OrdinaryDiffEqSDIRK
 import LinearSolve
 using LinearAlgebra, Printf, Statistics
 # EarthSciIO keeps its compressors as WEAKDEPS so a base install stays light; the
@@ -453,8 +453,15 @@ if ANY_MIDSTEP
     end
 end
 fc = SciMLBase.ODEFunction(f_chem_run!; jac = jac_run!, jac_prototype = mkjp(), tgrad = tgz)
-inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(),
-              OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU))
+# RESEACT_CHEM_ALG: the method of the chemistry half. rosenbrock23 (the default: nothing changes) or trbdf2, the
+# method of the MTK paper version (there with a sparse factorisation per cell and each cell's own step sizes;
+# here on the block-diagonal system of all cells, with one step size for all of them).
+const CHEM_ALG = lowercase(get(ENV, "RESEACT_CHEM_ALG", "rosenbrock23"))
+chem_alg = CHEM_ALG == "rosenbrock23" ? OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU) :
+           CHEM_ALG == "trbdf2"       ? OrdinaryDiffEqSDIRK.TRBDF2(autodiff = false, linsolve = LU) :
+           error("RESEACT_CHEM_ALG must be rosenbrock23 or trbdf2, got $CHEM_ALG")
+say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: SSPRK43, adaptive")
+inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
 # Forcing refresh at cadence boundaries: rewrite the live buffers in
 # run.merged_param from the discrete providers at time t, then rebuild the derived
 # discrete caches -- the functional equivalent of run.cb's affect!, which the

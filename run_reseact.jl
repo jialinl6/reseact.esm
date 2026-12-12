@@ -462,12 +462,33 @@ chem_alg = CHEM_ALG == "rosenbrock23" ? OrdinaryDiffEqRosenbrock.Rosenbrock23(au
            error("RESEACT_CHEM_ALG must be rosenbrock23 or trbdf2, got $CHEM_ALG")
 say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: SSPRK43, adaptive")
 inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
-# RESEACT_KEEP_SOLVER=1: the splitting problem and both solvers are built once and re-initialised for every macro
-# step (op_split.jl, `kept_split`), instead of being built anew 288 times a simulated day. Default 0 = as before.
-const KEEP_SOLVER = get(ENV, "RESEACT_KEEP_SOLVER", "0") == "1"
+# RESEACT_KEEP_SOLVER: 0 (default, as before) = the splitting problem and both solvers are built anew for every
+# macro step, 288 times a simulated day. 1 = built once and re-initialised through the splitting package for every
+# macro step (op_split.jl, `kept_split`). 2 = built once and the two inner solvers driven directly (`direct_split`),
+# which is what makes the first trial step of a macro step a choice:
+# RESEACT_FIRST_DT (with 2 only): macro (default) = each macro step restarts both solvers and first tries the
+# whole macro step, as a fresh build does; last = the solvers go on from the step size proposed when the previous
+# macro step ended (as GEOS-Chem keeps KPP's last step per cell); first = they start from what was proposed after
+# the first accepted step of the previous macro step.
+# RESEACT_STEP_TRACE=<file> (with 2 only): one line per accepted inner step (size, rejected attempts before it).
+const KEEP_MODE = get(ENV, "RESEACT_KEEP_SOLVER", "0")
+KEEP_MODE in ("0", "1", "2") || error("RESEACT_KEEP_SOLVER must be 0, 1 or 2, got $KEEP_MODE")
+const KEEP_SOLVER = KEEP_MODE != "0"
+const DIRECT_SPLIT = KEEP_MODE == "2"
+const FIRST_DT = Symbol(lowercase(get(ENV, "RESEACT_FIRST_DT", "macro")))
+FIRST_DT in (:macro, :last, :first) || error("RESEACT_FIRST_DT must be macro, last or first, got $FIRST_DT")
+(FIRST_DT == :macro || DIRECT_SPLIT) || error("RESEACT_FIRST_DT=$FIRST_DT needs RESEACT_KEEP_SOLVER=2")
+const STEP_TRACE = get(ENV, "RESEACT_STEP_TRACE", "")
+(isempty(STEP_TRACE) || DIRECT_SPLIT) || error("RESEACT_STEP_TRACE needs RESEACT_KEEP_SOLVER=2")
+const TRACE_IO = isempty(STEP_TRACE) ? nothing : open(STEP_TRACE, "w")
 const KEPT = KEEP_SOLVER ? Ref{Any}(nothing) : nothing
-say("    solvers: " * (KEEP_SOLVER ? "built once, re-initialised for every macro step (RESEACT_KEEP_SOLVER=1)" :
-                                     "built anew for every macro step"))
+say("    solvers: " * (KEEP_MODE == "0" ? "built anew for every macro step" :
+                       KEEP_MODE == "1" ? "built once, re-initialised for every macro step (RESEACT_KEEP_SOLVER=1)" :
+                       "built once, the two inner solvers driven directly (RESEACT_KEEP_SOLVER=2); first trial " *
+                       "step of a macro step: " *
+                       (FIRST_DT == :macro ? "the macro step, solvers restarted (RESEACT_FIRST_DT=macro)" :
+                        FIRST_DT == :last  ? "the step proposed when the previous macro step ended (RESEACT_FIRST_DT=last)" :
+                                             "the step proposed after the first accepted step of the previous macro step (RESEACT_FIRST_DT=first)")))
 # Forcing refresh at cadence boundaries: rewrite the live buffers in
 # run.merged_param from the discrete providers at time t, then rebuild the derived
 # discrete caches -- the functional equivalent of run.cb's affect!, which the
@@ -580,6 +601,7 @@ say("  t_hours  cos_sza     O3_min     O3_mean     O3_max      OH_max     NO2_me
 report(T0, u, 0.0); sink_put!(T0, u)
 
 ts = time(); nT = nC = 0; ok = true; nstep = 0; nbisect = 0
+nrT = 0; nrC = 0                                  # rejected inner steps, transport and chemistry
 t = T0
 while t < T_END - 1e-9
     global nstep += 1
@@ -593,6 +615,7 @@ while t < T_END - 1e-9
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
         reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL),
         refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
+        direct = DIRECT_SPLIT, first_dt = FIRST_DT, trace = TRACE_IO,
         on_bisect = (a, b) -> (global nbisect += 1;
                                say(@sprintf("    bisecting [%.0f, %.0f]", a, b))))
     # A macro step that did not succeed must NOT be papered over by advancing t:
@@ -635,6 +658,7 @@ while t < T_END - 1e-9
         break
     end
     global u = res.u; global nT += res.naT; global nC += res.naC
+    global nrT += res.nrT; global nrC += res.nrC
     global t = tnext
     report(t, u, time() - ts)
     if nstep % OUT_EVERY == 0
@@ -649,6 +673,8 @@ if sink !== nothing
 end
 
 o3m = [r.o3_mean for r in rows]
+TRACE_IO === nothing || close(TRACE_IO)
+say(@sprintf("STEPS inner steps accepted / rejected: transport %d / %d, chemistry %d / %d", nT, nrT, nC, nrC))
 say(@sprintf("RESULT label=%s cells=%d nstates=%d NS=%d window_h=%.2f macro_dt=%.0f nmacro=%d nT=%d nC=%d nbisect=%d solve_s=%.1f",
     LABEL, P.NC, P.N, P.NS, SOLVE_SECS / 3600, MACRO_DT, length(rows) - 1, nT, nC, nbisect, solve_s))
 say(@sprintf("DIURNAL O3_mean: start=%.5f min=%.5f max=%.5f end=%.5f  peak-to-trough=%.5f ppb  ok=%s",

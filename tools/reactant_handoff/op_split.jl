@@ -245,6 +245,146 @@ function kept_split_step!(ks::KeptSplit, u0, tspan;
             nmacro = nmacro)
 end
 
+# --------------------------------------------------------------------------- #
+# The same macro step with the two inner solvers DRIVEN DIRECTLY.
+#
+# For two plain ODE solvers the package's Lie-Trotter step is, per solver: copy the state into the solver and
+# mark it modified (its "forward sync"), `step!(solver, dt, true)`, copy the state back. `direct_split` takes
+# the two solvers the package builds (so they are built exactly as before) and does those three things itself.
+# What that buys is the choice of the FIRST TRIAL STEP of each solver in a macro step (`first_dt`):
+#
+#   :macro  the whole macro step, with the solver re-initialised, as a fresh build does. This is the old
+#           behaviour (measured 2026-12-11: about half of all chemistry attempts are then rejected, because
+#           every macro step begins by trying 300 s).
+#   :last   the solvers are NOT re-initialised: each goes on from the step size its controller proposed when
+#           the previous macro step ended (what GEOS-Chem does with KPP: the last predicted step is kept per
+#           grid cell and is the next call's starting step).
+#   :first  as :last, but the first trial step is what the controller proposed after the FIRST accepted step
+#           of the previous macro step: every macro step starts from a freshly transported state, so the
+#           start of the previous one is the nearer guide than its end.
+#
+# Under :last and :first the solvers' step counters run on, so the inner solvers' own limit on the number of
+# steps (`maxiters`, 1e5 by default: about two weeks of 300 s steps) is lifted.
+# --------------------------------------------------------------------------- #
+mutable struct DirectSplit{IT, IC}
+    it::IT                        # transport solver
+    ic::IC                        # chemistry solver
+    ubuf::Vector{Float64}         # the end state handed back
+    tst::Any                      # the package integrator's stop and save settings: passed on when re-initialising
+    sav::Any
+    first_dt::Symbol
+    memT::Float64                 # :first -- what each controller proposed after its first accepted step of the
+    memC::Float64                 #           previous macro step (0 = no macro step done yet)
+    trace::Union{Nothing, IO}     # one line per accepted inner step, when given
+end
+
+"""
+    direct_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt, reltols, abstols, first_dt, trace) -> DirectSplit
+
+Build the two inner solvers as `kept_split` does (through the package) and keep them for `direct_split_step!`.
+"""
+function direct_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt::Real, reltols = nothing, abstols = nothing,
+                      first_dt::Symbol = :macro, trace::Union{Nothing, IO} = nothing)
+    first_dt in (:macro, :last, :first) || error("first_dt must be :macro, :last or :first, got $first_dt")
+    ks = kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt, reltols = reltols, abstols = abstols)
+    it, ic = ks.integ.child_subintegrators
+    if first_dt != :macro
+        it.opts.maxiters = typemax(Int); ic.opts.maxiters = typemax(Int)
+    end
+    trace === nothing || println(trace, "macro_t0,solver,t,dt,rejected_before,eest,proposed_next")
+    return DirectSplit(it, ic, ks.ubuf, ks.integ._tstops, ks.integ._saveat, first_dt, 0.0, 0.0, trace)
+end
+
+_direct_ok(ch) = ch.sol.retcode == SciMLBase.ReturnCode.Success || ch.sol.retcode == SciMLBase.ReturnCode.Default
+
+# The package's re-initialisation of one inner solver for a new macro step (its `_subreinit_child!`): the first
+# trial step set to the macro step, then the solver's own `reinit!`.
+function _direct_restart!(ch, t0::Float64, tf::Float64, tst, sav)
+    if ch.dtchangeable
+        SciMLBase.set_proposed_dt!(ch, tf - t0)
+        ch.dt = tf - t0
+    end
+    SciMLBase.reinit!(ch; t0 = t0, tf = tf, erase_sol = false, tstops = tst, saveat = sav,
+                      reinit_callbacks = true, reinit_retcode = true)
+    return nothing
+end
+
+# One inner solver over [tcur, tcur + d] from the state `src`; its end state is `ch.u`. `dt0 > 0`: the first
+# trial step. Returns (ok, what the controller proposed after the first accepted step).
+function _direct_half!(ch, src::Vector{Float64}, tcur::Float64, d::Float64, dt0::Float64,
+                       trace, tag::Char, t0macro::Float64)
+    ch.u === src || copyto!(ch.u, src)                       # the package's forward sync ...
+    copyto!(ch.uprev, ch.u)
+    @static if isdefined(SciMLBase, :derivative_discontinuity!)
+        SciMLBase.derivative_discontinuity!(ch, true)
+    else
+        SciMLBase.u_modified!(ch, true)
+    end
+    abs(ch.t - tcur) <= 1e-6 || error("direct_split: inner solver at t=$(ch.t), macro step at t=$tcur")
+    dt0 > 0 && SciMLBase.set_proposed_dt!(ch, min(dt0, d))
+    next_t = ch.t + d                                        # ... and `step!(child, d, true)`, one accepted
+    SciMLBase.add_tstop!(ch, next_t)                         # step at a time
+    prop = 0.0; isfirst = true
+    while ch.t < next_t
+        r0 = Int(ch.stats.nreject)
+        SciMLBase.step!(ch)
+        _direct_ok(ch) || return (false, prop)
+        isfirst && (prop = abs(ch.dtpropose); isfirst = false)
+        trace === nothing || println(trace, t0macro, ',', tag, ',', ch.t, ',', ch.t - ch.tprev, ',',
+                                     Int(ch.stats.nreject) - r0, ',', ch.EEst, ',', ch.dtpropose)
+    end
+    return (true, prop)
+end
+
+"""
+    direct_split_step!(ds, u0, tspan; refresh, forcing_tstops, clamp_nonneg)
+
+One call of `lie_trotter_solve` over `tspan` (one macro step) on the two solvers of `ds`. Returns the same
+NamedTuple; its `u` is `ds.ubuf` (valid until the next call) when the step succeeded, a copy of the failed state
+otherwise. `u0` is never written.
+"""
+function direct_split_step!(ds::DirectSplit, u0, tspan;
+                            refresh = (_t -> nothing), forcing_tstops = Float64[],
+                            clamp_nonneg::Bool = true)
+    it = ds.it; ic = ds.ic
+    t0 = Float64(tspan[1]); tf = Float64(tspan[2])
+    if ds.first_dt == :macro
+        _direct_restart!(it, t0, tf, ds.tst, ds.sav)
+        _direct_restart!(ic, t0, tf, ds.tst, ds.sav)
+    end
+    a0T = Int(it.stats.naccept); r0T = Int(it.stats.nreject)
+    a0C = Int(ic.stats.naccept); r0C = Int(ic.stats.nreject)
+    fstops = Set(round(t; digits = 6) for t in forcing_tstops if t0 + 1e-6 < t <= tf + 1e-6)
+    stops  = sort!(unique!(vcat(collect(fstops), Float64[tf])))
+    tcur = t0
+    nmacro = 0
+    ok = true
+    src = u0 isa Vector{Float64} ? u0 : collect(float(u0))
+    for tnext in stops
+        tnext <= tcur + 1e-9 && continue
+        d = tnext - tcur
+        head = nmacro == 0 && ds.first_dt == :first
+        ok, pT = _direct_half!(it, src, tcur, d, head ? ds.memT : 0.0, ds.trace, 'T', t0)
+        ok || break
+        ok, pC = _direct_half!(ic, it.u, tcur, d, head ? ds.memC : 0.0, ds.trace, 'C', t0)
+        ok || break
+        if nmacro == 0
+            ds.memT = pT; ds.memC = pC
+        end
+        clamp_nonneg && (ic.u .= max.(ic.u, 0.0))                # as in lie_trotter_solve
+        src = ic.u
+        tcur = tnext
+        nmacro += 1
+        round(tcur; digits = 6) in fstops && refresh(tcur)
+    end
+    ok && copyto!(ds.ubuf, ic.u)
+    return (; u = ok ? ds.ubuf : copy(_direct_ok(it) ? ic.u : it.u),
+            retcode = ok ? SciMLBase.ReturnCode.Success : (_direct_ok(it) ? ic.sol.retcode : it.sol.retcode),
+            naT = Int(it.stats.naccept) - a0T, nrT = Int(it.stats.nreject) - r0T,
+            naC = Int(ic.stats.naccept) - a0C, nrC = Int(ic.stats.nreject) - r0C,
+            nmacro = nmacro)
+end
+
 """
     lie_trotter_solve_bisect(f_trans!, fc, u0, tspan, p, inner_algs;
                              macro_dt, min_macro_dt = 9.0, kwargs...)
@@ -298,14 +438,27 @@ fix that makes all of this unnecessary (HELPERS.md §3).
 function lie_trotter_solve_bisect(f_trans!, fc, u0, tspan, p, inner_algs;
                                   macro_dt, min_macro_dt::Real = 9.0,
                                   on_bisect = (_t0, _tf) -> nothing,
-                                  keep::Union{Nothing,Base.RefValue{Any}} = nothing, kwargs...)
+                                  keep::Union{Nothing,Base.RefValue{Any}} = nothing,
+                                  direct::Bool = false, first_dt::Symbol = :macro,
+                                  trace::Union{Nothing, IO} = nothing, kwargs...)
     t0 = Float64(tspan[1]); tf = Float64(tspan[2])
     # `keep` (a `Ref{Any}(nothing)` the caller holds for the whole run): the FIRST attempt of the step runs on
-    # solvers kept between calls (built at the first call, `kept_split`). A failed attempt is retried over two
-    # halves on fresh solvers exactly as before: the recursive calls below pass no `keep`.
+    # solvers kept between calls (built at the first call: `kept_split`, or with `direct` the two inner solvers
+    # driven directly, `direct_split`). A failed attempt is retried over two halves on fresh solvers exactly as
+    # before: the recursive calls below pass no `keep`. After a failure the directly driven solvers are dropped
+    # and built again at the next call (their clocks and step sizes are those of the failed attempt).
     if keep === nothing
         r = lie_trotter_solve(f_trans!, fc, u0, (t0, tf), p, inner_algs;
                               macro_dt = macro_dt, kwargs...)
+    elseif direct
+        keep[] === nothing && (keep[] = direct_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt,
+            reltols = get(kwargs, :reltols, nothing), abstols = get(kwargs, :abstols, nothing),
+            first_dt = first_dt, trace = trace))
+        r = direct_split_step!(keep[], u0, (t0, tf);
+            refresh = get(kwargs, :refresh, (_t -> nothing)),
+            forcing_tstops = get(kwargs, :forcing_tstops, Float64[]),
+            clamp_nonneg = get(kwargs, :clamp_nonneg, true))
+        _ltg_ok(r) || (keep[] = nothing)
     else
         keep[] === nothing && (keep[] = kept_split(f_trans!, fc, u0, t0, p, inner_algs; macro_dt = macro_dt,
             reltols = get(kwargs, :reltols, nothing), abstols = get(kwargs, :abstols, nothing)))

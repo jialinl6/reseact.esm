@@ -349,19 +349,32 @@ end
 # only contiguous once the state is permuted species-major -> cell-major).
 # --------------------------------------------------------------------------- #
 P = cellmajor_perm(run.var_map)
-f_trans_cm! = cellmajor_rhs(run.funcs[1], P.sm_of_cm)
-f_chem_cm!  = cellmajor_rhs(run.funcs[2], P.sm_of_cm)
+# RESEACT_REORDER: how the state is moved between the solvers' order (cell-major) and the model functions' order
+# (species-major) around every right-hand-side and Jacobian call: two passes over the whole state per
+# right-hand-side call (1.87 million values each at 143,820 cells), one per Jacobian. serial (default, as before)
+# = on one thread. threaded = the same copies, a cell's values per task, on Polyester's worker pool
+# (cellmajor_rhs_blocks; block_sym_jac's gather_on_alg, so under RESEACT_JAC=sym only for the Jacobian). Pure
+# copies of the same values to the same places, so the same numbers.
+const REORDER = lowercase(get(ENV, "RESEACT_REORDER", "serial"))
+REORDER in ("serial", "threaded") || error("RESEACT_REORDER must be serial or threaded, got $REORDER")
+f_trans_cm! = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[1], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
+                                      cellmajor_rhs(run.funcs[1], P.sm_of_cm)
+f_chem_cm!  = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
+                                      cellmajor_rhs(run.funcs[2], P.sm_of_cm)
 # The chemistry W's block LU and solve run on Polyester's worker pool (MapPolyester), the pool EarthSciAST's kernels
 # use: handed to ordinary Julia tasks between those kernels they wait on its spinning workers and run nearly serially.
 # Bit-identical digest, 20% off the CONUS time loop on top of the generic LU. Needs an EarthSciMLBase checkout with
 # MapPolyester (src/map_algorithm.jl + ext/polyester_map.jl; see README). Under sym the Jacobian's per-cell block fill
 # runs on the same map (block_sym_jac).
 jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = MapPolyester()) :
-                JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
+                JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
+                                                 gather_on_alg = REORDER == "threaded") :
                                    block_ad_jac(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester())
 say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
                              JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
                                                 "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
+say("    state reorder around the model functions: " * (REORDER == "threaded" ?
+    "a cell's values per task on MapPolyester (RESEACT_REORDER=threaded)" : "one thread (RESEACT_REORDER=serial)"))
 say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM, RESEACT_ATOL_CHEM); transport rtol %.1e (RESEACT_RTOL_TRANS) atol %.1e",
     RTOL_CHEM, ATOL_CHEM, RTOL_TRANS, ATOL_T))
 # RESEACT_SEED_NC: the states a seed file names start from it (tools/seed_state.jl). Done HERE, on the state in

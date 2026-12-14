@@ -258,6 +258,144 @@ if W_BUILD == "threaded"
     end
 end
 
+# RESEACT_CHEM_STEP: who does the vector arithmetic of one Rosenbrock23 attempt (the stage states, the right-hand
+# sides of the three linear solves, the error estimate and its scaling). library (default, as before) = the solver
+# library's routine: about a dozen passes over the whole state, each on one thread (at 143,820 cells that is the
+# larger part of the solver's own work). threaded = the same routine (OrdinaryDiffEqRosenbrock 1.31.1,
+# `perform_step!` for Rosenbrock23 with the identity mass matrix, copied statement by statement) with those passes
+# on Polyester's worker pool, neighbouring passes merged into one loop. Every entry is computed by the same scalar
+# expression under the library's own `@muladd`; the Jacobian, W, the three linear solves, the error norm and the
+# step-size control around the attempt are the library's calls as before. Same arithmetic per entry, so the same
+# numbers. The linear solver's solution vector is the cache's `tmp` (the library builds it so), which the passes
+# below read and overwrite entry by entry exactly as the library's statements do in sequence.
+const CHEM_STEP = lowercase(get(ENV, "RESEACT_CHEM_STEP", "library"))
+CHEM_STEP in ("library", "threaded") || error("RESEACT_CHEM_STEP must be library or threaded, got $CHEM_STEP")
+if CHEM_STEP == "threaded"
+    POLYESTER_OK || error("RESEACT_CHEM_STEP=threaded needs Polyester")
+    pkgversion(OrdinaryDiffEqRosenbrock) == v"1.31.1" ||
+        error("RESEACT_CHEM_STEP=threaded copies the Rosenbrock23 step of OrdinaryDiffEqRosenbrock 1.31.1; this is " *
+              "$(pkgversion(OrdinaryDiffEqRosenbrock)): compare the library's routine with the copy before using it")
+    # slabs of the state per pass: a few per thread, so a slab is long enough to vectorise and short enough to balance
+    @eval const _TS_NB = 4 * Threads.nthreads()
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_weight!(weight, uprev, abstol, reltol, inorm, t)
+        N = length(weight); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi     # the library: calculate_residuals!(weight, fill!(weight, 1), uprev, uprev, ...)
+                weight[i] = OrdinaryDiffEqRosenbrock.calculate_residuals(1.0, uprev[i], uprev[i], abstol, reltol, inorm, t)
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_stage1!(k₁, u, uprev, x, neginvdtγ, dto2)
+        N = length(u); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                k₁[i] = x[i] * neginvdtγ             # @.. veck₁ = vecu * neginvdtγ
+                u[i] = uprev[i] + dto2 * k₁[i]       # @.. u = uprev + dto2 * k₁
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_rhs2!(linsolve_tmp, tmp, f₁, k₁)
+        N = length(tmp); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                tmp[i] = k₁[i]                       # copyto!(tmp, k₁)
+                linsolve_tmp[i] = f₁[i] - tmp[i]     # @.. linsolve_tmp = f₁ - tmp
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_stage2!(k₂, u, uprev, x, k₁, neginvdtγ, dt)
+        N = length(u); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                k₂[i] = x[i] * neginvdtγ + k₁[i]     # @.. veck₂ = vecu * neginvdtγ + veck₁
+                u[i] = uprev[i] + dt * k₂[i]         # @.. u = uprev + dt * k₂
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_rhs3!(linsolve_tmp, fsallast, k₂, f₁, k₁, fsalfirst, dT, c₃₂, dt)
+        N = length(linsolve_tmp); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                linsolve_tmp[i] = fsallast[i] - c₃₂ * (k₂[i] - f₁[i]) - 2(k₁[i] - fsalfirst[i]) + dt * dT[i]
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_error!(atmp, tmp, k₃, x, k₁, k₂, uprev, u, neginvdtγ, dto6, abstol, reltol, inorm, t)
+        N = length(atmp); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                k₃[i] = x[i] * neginvdtγ                         # @.. veck3 = vecu * neginvdtγ
+                tmp[i] = dto6 * (k₁[i] - 2 * k₂[i] + k₃[i])      # @.. tmp = dto6 * (k₁ - 2 * k₂ + k₃)
+                atmp[i] = OrdinaryDiffEqRosenbrock.calculate_residuals(tmp[i], uprev[i], u[i], abstol, reltol, inorm, t)
+            end
+        end
+        return nothing
+    end
+    @eval function OrdinaryDiffEqRosenbrock.perform_step!(
+            integrator,
+            cache::OrdinaryDiffEqRosenbrock.Rosenbrock23Cache{Vector{Float64}, Vector{Float64}, <:Any, <:Any, <:BlockDiagonal},
+            repeat_step = false)
+        (; t, dt, uprev, u, f, p, opts) = integrator
+        (; k₁, k₂, k₃, f₁, fsalfirst, fsallast, dT, W, tmp, linsolve_tmp, atmp, weight, stage_limiter!, step_limiter!) = cache
+        (; c₃₂, d) = cache.tab
+        abstol = opts.abstol; reltol = opts.reltol; inorm = opts.internalnorm
+        # anything this copy does not cover goes to the library's own routine
+        (integrator.f.mass_matrix === I && opts.adaptive && abstol isa Float64 && reltol isa Float64) ||
+            return invoke(OrdinaryDiffEqRosenbrock.perform_step!,
+                          Tuple{Any, OrdinaryDiffEqRosenbrock.Rosenbrock23Cache, Any}, integrator, cache, repeat_step)
+        dtγ = dt * d
+        neginvdtγ = -inv(dtγ)
+        dto2 = dt / 2
+        dto6 = dt / 6
+        if repeat_step
+            f(integrator.fsalfirst, uprev, p, t)
+            OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.increment_nf!(integrator.stats, 1)
+        end
+        new_W = OrdinaryDiffEqRosenbrock.calc_rosenbrock_differentiation!(integrator, cache, dtγ, dtγ, repeat_step)
+        _ts_weight!(weight, uprev, abstol, reltol, inorm, t)
+        linres1 = if repeat_step || !new_W
+            OrdinaryDiffEqRosenbrock.dolinsolve(integrator, cache.linsolve; A = nothing,
+                b = OrdinaryDiffEqRosenbrock._vec(linsolve_tmp), du = integrator.fsalfirst, u = u, p = p, t = t,
+                weight = weight, solverdata = (; gamma = dtγ))
+        else
+            OrdinaryDiffEqRosenbrock.dolinsolve(integrator, cache.linsolve; A = W,
+                b = OrdinaryDiffEqRosenbrock._vec(linsolve_tmp), du = integrator.fsalfirst, u = u, p = p, t = t,
+                weight = weight, solverdata = (; gamma = dtγ))
+        end
+        _ts_stage1!(k₁, u, uprev, OrdinaryDiffEqRosenbrock._vec(linres1.u), neginvdtγ, dto2)
+        integrator.stats.nsolve += 1
+        stage_limiter!(u, integrator, p, t + dto2)
+        f(f₁, u, p, t + dto2)
+        OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.increment_nf!(integrator.stats, 1)
+        _ts_rhs2!(linsolve_tmp, tmp, f₁, k₁)
+        linres2 = OrdinaryDiffEqRosenbrock.dolinsolve(integrator, linres1.cache; b = OrdinaryDiffEqRosenbrock._vec(linsolve_tmp))
+        _ts_stage2!(k₂, u, uprev, OrdinaryDiffEqRosenbrock._vec(linres2.u), k₁, neginvdtγ, dt)
+        integrator.stats.nsolve += 1
+        stage_limiter!(u, integrator, p, t + dt)
+        step_limiter!(u, integrator, p, t + dt)
+        f(fsallast, u, p, t + dt)
+        OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.increment_nf!(integrator.stats, 1)
+        _ts_rhs3!(linsolve_tmp, fsallast, k₂, f₁, k₁, fsalfirst, dT, c₃₂, dt)
+        linres3 = OrdinaryDiffEqRosenbrock.dolinsolve(integrator, linres2.cache; b = OrdinaryDiffEqRosenbrock._vec(linsolve_tmp))
+        _ts_error!(atmp, tmp, k₃, OrdinaryDiffEqRosenbrock._vec(linres3.u), k₁, k₂, uprev, u, neginvdtγ, dto6, abstol, reltol, inorm, t)
+        integrator.stats.nsolve += 1
+        integrator.EEst = inorm(atmp, t)
+        cache.linsolve = linres3.cache
+        return nothing
+    end
+end
+
 # FastJX's solar chain (NOAA Spencer, as GasChem's FastJX), mirrored here ONLY to
 # label the output rows with the sun angle the run is seeing (FastJX's cosSZA is
 # an internal observed, not a state, so it is not in `u`). Same constants and
@@ -527,6 +665,8 @@ say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: " *
      uppercase(TRANS_ALG) * ", one fixed step per macro step, no error control (RESEACT_TRANS_ALG)"))
 say("    chemistry W = J - I/(g dt): " * (W_BUILD == "threaded" ? "built in one threaded pass over the blocks (RESEACT_W_BUILD=threaded)" :
                                                               "built by the solver library, one thread (RESEACT_W_BUILD=generic)"))
+say("    chemistry attempt's vector arithmetic: " * (CHEM_STEP == "threaded" ? "the library's Rosenbrock23 routine copied, its passes on Polyester's pool (RESEACT_CHEM_STEP=threaded)" :
+                                                    "the solver library's routine, one thread (RESEACT_CHEM_STEP=library)"))
 inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
 # RESEACT_KEEP_SOLVER: 0 (default, as before) = the splitting problem and both solvers are built anew for every
 # macro step, 288 times a simulated day. 1 = built once and re-initialised through the splitting package for every

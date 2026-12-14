@@ -182,7 +182,61 @@ function prepare_split_docs(model_path; rule = nothing, nparts = 2,
         ps = split_system(flat, r; nparts = nparts)       # [transport, chemistry]
         ([index_promoted_refs_by_loop!(EA.flattened_to_esm(p), promoted) for p in ps], ps)
     end
+    # RESEACT_PRUNE_UNREAD = "" (default: nothing is pruned) | a name prefix, e.g. "FJColumn."
+    # Every split part carries EVERY observed definition of the model. A part whose state equations read none of a
+    # component's fields (the transport part and the column photolysis) still builds that component's recurrences
+    # ("materialized whether or not anything reads it", EarthSciAST build.jl) while leaving their unread inputs
+    # inline, and an inlined input cannot be resolved inside a sweep body: the build stops with
+    # E_TREEWALK_UNSUPPORTED_RECURRENCE. With a prefix set, the observeds with that prefix that no state equation
+    # of a part reaches are removed from that part's document before it is built.
+    prefix = get(ENV, "RESEACT_PRUNE_UNREAD", "")
+    isempty(prefix) || foreach(d -> prune_unread_observeds!(d, prefix; say = say), docs)
     return return_parts ? (docs, parts) : docs
+end
+
+"""
+    prune_unread_observeds!(doc, prefix; say = println) -> doc
+
+Remove from the emitted part document `doc` the observed definitions (and their variable entries) whose name starts
+with `prefix` and that no state equation reaches through the observed definitions. See RESEACT_PRUNE_UNREAD.
+"""
+function prune_unread_observeds!(doc::AbstractDict, prefix::AbstractString; say = println)
+    M = doc["models"]["Flattened"]
+    function names!(acc::Vector{String}, e)
+        if e isa AbstractString
+            push!(acc, e)
+        elseif e isa AbstractDict
+            for (_, v) in e; names!(acc, v); end            # every field: args, expr, filter, ranges, bindings, ...
+        elseif e isa AbstractVector
+            for a in e; names!(acc, a); end
+        end
+        return acc
+    end
+    obsdef = Dict{String,Any}(); stack = String[]
+    for eq in M["equations"]
+        l = get(eq, "lhs", nothing)
+        if l isa AbstractString
+            haskey(obsdef, l) || (obsdef[l] = eq["rhs"])
+        else
+            names!(stack, eq)
+        end
+    end
+    for (k, v) in M                                          # anything else in the model block that holds expressions
+        k in ("equations", "variables") || names!(stack, v)
+    end
+    need = Set{String}()
+    while !isempty(stack)
+        n = pop!(stack)
+        n in need && continue
+        push!(need, n)
+        haskey(obsdef, n) && names!(stack, obsdef[n])
+    end
+    drop = Set{String}(l for l in keys(obsdef) if startswith(l, prefix) && !(l in need))
+    isempty(drop) && return doc
+    filter!(eq -> !(get(eq, "lhs", nothing) isa AbstractString && eq["lhs"] in drop), M["equations"])
+    for l in drop; delete!(M["variables"], l); end
+    say("    pruned $(length(drop)) unread observeds with prefix \"$prefix\" from a split part ($(length(obsdef) - length(drop)) observeds left)")
+    return doc
 end
 
 # --------------------------------------------------------------------------- #
@@ -367,7 +421,22 @@ function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
         "GEOSFP.HFLUX"    => mk("A1", "HFLUX", 1800.0, 3600.0, 24),
         "GEOSFP.CLOUD" => mk("A3cld", "CLOUD", 5400.0, 10800.0, 8),
         "GEOSFP.PFLCU"   => mk("A3mstE", "PFLCU", 5400.0, 10800.0, 8),
-        "GEOSFP.PFLLSAN" => mk("A3mstE", "PFLLSAN", 5400.0, 10800.0, 8))
+        "GEOSFP.PFLLSAN" => mk("A3mstE", "PFLLSAN", 5400.0, 10800.0, 8),
+        # The cloud fields and the total ozone of the column photolysis component FJColumn
+        # (reseact_fjreal_*.esm), same pattern as CLOUD.
+        "GEOSFP.QL"     => mk("A3cld", "QL", 5400.0, 10800.0, 8),
+        "GEOSFP.QI"     => mk("A3cld", "QI", 5400.0, 10800.0, 8),
+        "GEOSFP.TAUCLW" => mk("A3cld", "TAUCLW", 5400.0, 10800.0, 8),
+        "GEOSFP.TAUCLI" => mk("A3cld", "TAUCLI", 5400.0, 10800.0, 8),
+        "GEOSFP.TO3"    => mk("A1", "TO3", 1800.0, 3600.0, 24))
+    # These five fields are read only by a model that mounts the column photolysis component. RESEACT_FJ_COLUMN=1
+    # keeps them; without it they are not provided, so a run of the base model (table Fast-JX) builds exactly as
+    # it did before the column version existed.
+    if get(ENV, "RESEACT_FJ_COLUMN", "0") != "1"
+        for k in ("GEOSFP.QL", "GEOSFP.QI", "GEOSFP.TAUCLW", "GEOSFP.TAUCLI", "GEOSFP.TO3")
+            delete!(providers, k)
+        end
+    end
     params = Dict(
         "GEOSFP.t_interp_ref_I3" => 0.0, "GEOSFP.dt_interp_I3" => 10800.0,
         "GEOSFP.t_interp_ref_A3" => 5400.0, "GEOSFP.dt_interp_A3" => 10800.0,
@@ -466,11 +535,89 @@ function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
                 :select => Dict("axes" => Any[Dict("indices" => [c - 1]), "all", "all"])))
     end
 
+    # --- The two monthly climatologies of the column photolysis (FJClim) ------------------------------------
+    # The UV surface albedo and the ozone profile shape are the only inputs of FJColumn that GEOS-FP does not
+    # carry. A document that mounts the loader FJClim (EarthSciModels earthsci_data/fjclim.esm) gets them as
+    # TIME-DEPENDENT data that FOLLOW THE MODEL DATE, as the loader file declares them: one file per calendar
+    # month, one record, held through its month. The refresh times are the month starts from the epoch's month
+    # to the month of the last weather day, in model seconds (the first is <= 0). No setting chooses the month,
+    # so photolysis and weather cannot disagree. The files are at the fields' source resolution (the component
+    # averages onto the model grid), one per month for every grid, and lie beside the loader
+    # (`earthsci_data/fjclim/`); RESEACT_FJ_CLIM_DIR names another folder.
+    # Time-dependent on purpose, also for the build: such fields are live buffers, so the component's averaging
+    # arrays become caches filled once per refresh. Bound as constants (the first form of this block), the
+    # compiler copied the whole averaging sum into every reader of the albedo: the chemistry part then built in
+    # 1,310 s against 103 s (4 x 5, measured 11 Dec 2026).
+    # A document with ONE month's numbers written into the component (the earlier form) is refused when that
+    # month is not the run's.
+    fjmount = fj_clim_mount()
+    if fjmount.loader
+        climdir = get(ENV, "RESEACT_FJ_CLIM_DIR", joinpath(dirname(fjmount.component), "fjclim"))
+        climpath(d) = joinpath(climdir, string("fjclim.m", lpad(Dates.month(d), 2, '0'), ".nc"))
+        climmonths = collect(Dates.firstdayofmonth(EPOCH_DATE):Dates.Month(1):
+                             Dates.firstdayofmonth(EPOCH_DATE + Dates.Day(ndays - 1)))
+        for d in climmonths
+            isfile(climpath(d)) || error("the model mounts FJClim, but the climatology file of month " *
+                "$(Dates.month(d)) does not exist: $(climpath(d)) (made by EarthSciModels " *
+                "components/gaschem/fastjx/column/make_fjclim_files.py; RESEACT_FJ_CLIM_DIR names the folder)")
+        end
+        climticks = [86400.0 * Dates.value(d - EPOCH_DATE) for d in climmonths]
+        climfile(t) = climpath(EPOCH_DATE + Dates.Day(floor(Int, t / 86400)))
+        # Local files with their own reader cache: a local copy, never a download, also under EARTHSCI_OFFLINE=1
+        # (the weather cache is then read-only), and a file rewritten at the same path is noticed. The cache lies
+        # outside the checkout: RESEACT_FJ_CLIM_CACHE, or a temporary folder of this process (the files are small).
+        # No `time_dim`: the whole one-record file is the sample, so the fields keep the file's shape
+        # ([1, 91, 144] and [1, 18, 51], what FJColumn declares).
+        climcache = EarthSciIO.Cache(; root = get(ENV, "RESEACT_FJ_CLIM_CACHE", mktempdir()), offline = false)
+        for v in ("UVALB", "O3CLIM")
+            providers["FJClim.$v"] = EarthSciIO.discrete_provider(
+                climcache, t -> string("file://", climfile(t)), climticks; format = "netcdf", variables = [v])
+        end
+        println("    photolysis climatologies (UV albedo, ozone profile shape): follow the model date, month",
+                length(climmonths) == 1 ? " " : "s ", join((lpad(Dates.month(d), 2, '0') for d in climmonths), ", "),
+                " over the weather days; at the start ",
+                climfile(t0 === nothing ? 0.0 : Float64(t0)))
+    elseif fjmount.inline_month !== nothing
+        fjmount.inline_month == nei_m || error(
+            "the photolysis component of $(fjmount.component) carries the albedo and ozone climatology of month " *
+            "$(fjmount.inline_month), but the run's month is $nei_m (epoch $EPOCH_DATE): generate it with " *
+            "--clim input (any month) or for this month")
+        println("    photolysis climatologies: month $(fjmount.inline_month), written into the component (matches the run)")
+    end
+
     co = JSON3.read(read(joinpath(dir, "hybrid_coefs.json"), String))
     const_arrays = Dict{String,Any}(
         "Transport3D.dA" => Float64.(co.dA), "Transport3D.dB" => Float64.(co.dB),
         "Transport3D.Ap" => Float64.(co.Ap), "Transport3D.Bp" => Float64.(co.Bp))
     return (; providers, parameters = params, const_arrays)
+end
+
+"""
+    fj_clim_mount() -> (; loader, inline_month, component)
+
+How the model document in use (`RESEACT_MODEL`, default: none of this) gets the two monthly climatologies of the
+column photolysis: `loader` = it mounts `FJClim` (time-dependent data inputs that follow the model date; `component` is then the loader's
+file); otherwise `inline_month` = the month whose numbers are written into its `FJColumn` component (read from the
+component's description, "Month N (albedo and ozone climatology inline)"), or `nothing` when the document has no
+such component.
+"""
+function fj_clim_mount()
+    path = get(ENV, "RESEACT_MODEL", "")
+    (isempty(path) || !isfile(path)) && return (; loader = false, inline_month = nothing, component = "")
+    models = JSON3.read(read(path, String)).models
+    if haskey(models, :FJClim)
+        lref = get(models.FJClim, :ref, nothing)
+        lref === nothing && error("the model's FJClim is not mounted by reference; RESEACT_FJ_CLIM_DIR must name the monthly files")
+        return (; loader = true, inline_month = nothing, component = normpath(joinpath(dirname(path), String(lref))))
+    end
+    haskey(models, :FJColumn) || return (; loader = false, inline_month = nothing, component = "")
+    ref = get(models.FJColumn, :ref, nothing)
+    ref === nothing && return (; loader = false, inline_month = nothing, component = "")
+    comp = normpath(joinpath(dirname(path), String(ref)))
+    isfile(comp) || return (; loader = false, inline_month = nothing, component = comp)
+    desc = String(get(get(JSON3.read(read(comp, String)), :metadata, (;)), :description, ""))
+    m = match(r"Month (\d+) \(albedo and ozone climatology inline\)", desc)
+    return (; loader = false, inline_month = m === nothing ? nothing : parse(Int, m.captures[1]), component = comp)
 end
 
 # --------------------------------------------------------------------------- #

@@ -279,10 +279,17 @@ end
 # results bit-identical; 5,000 makes the loop 2.7x slower. `get!` keeps a cap
 # already set in the environment.
 get!(ENV, "ESS_CODEGEN_FN_NODE_CAP", "10000")
+# A model whose column photolysis component takes the step's time from a live buffer instead of `t`
+# (FJColumn.tclock, a 1-element array) gets that buffer here; the loop below writes each macro step's midpoint
+# into it and fills the forcing-derived caches again before the step. Models without it are untouched.
+const FJ_CLOCK = haskey(docs[2]["models"]["Flattened"]["variables"], "FJColumn.tclock")
+fj_param_arrays = Dict{String,Any}()
+FJ_CLOCK && (fj_param_arrays["FJColumn.tclock"] = [T0 + MACRO_DT / 2])
+FJ_CLOCK && say("    FJColumn.tclock: the photolysis component's time comes from a step-clock buffer (written per macro step)")
 tb = time()
 run = build_split_run(docs, (T0, T_END);
     providers = ff.providers, const_arrays = ff.const_arrays,
-    parameters = ff.parameters, slice = SLICE)
+    parameters = ff.parameters, slice = SLICE, param_arrays = fj_param_arrays)
 say(@sprintf("BUILD %.2f s  nstates=%d", time() - tb, length(run.u0)))
 
 # RESEACT_JAC=sym: the band program of the chemistry part, built :inplace from the
@@ -292,14 +299,34 @@ say(@sprintf("BUILD %.2f s  nstates=%d", time() - tb, length(run.u0)))
 # parts (document, pattern, scatter) come from the setup cache, keyed as the prepared
 # model is; only the build runs.
 JACMODE == "sym" && include(joinpath(REPO, "tools", "rx_band_program.jl"))
+JACMODE == "sym" && FJ_CLOCK && include(joinpath(REPO, "tools", "fj_flux_inputs.jl"))
 BAND = nothing
 if JACMODE == "sym"
     tj = time()
+    # With the column photolysis component in the model (FJ_CLOCK) the Jacobian program takes its 18 layer fluxes
+    # as inputs instead of building and evaluating a second copy of the column solver (tools/fj_flux_inputs.jl):
+    # the fluxes depend on no state, so they are no part of the Jacobian.
+    fj_jacin = FJ_CLOCK
+    fj_jac_bufs = Dict{String,Array{Float64}}()
+    band_kw = (; run.build_kwargs..., materialize_out = EA.DiscreteMaterializer())
+    band_tf = identity
+    if fj_jacin
+        run.dms[2].materialize!()
+        for nm in sort!(String[k for k in keys(run.dms[2].caches) if occursin(r"^FJColumn\.Fc_\d+$", k)])
+            fj_jac_bufs[nm] = copy(run.dms[2].caches[nm])
+        end
+        length(fj_jac_bufs) == 18 || error("the chemistry part holds $(length(fj_jac_bufs)) of the 18 fields FJColumn.Fc_<band>")
+        band_kw = (; band_kw..., param_arrays = merge(run.build_kwargs.param_arrays, fj_jac_bufs))
+        band_tf = d -> (cut = FJFluxInputs.cut!(d; say = say);
+                        sort(cut) == sort!(collect(keys(fj_jac_bufs))) || error("the Jacobian document's flux names are not the chemistry part's");
+                        d)
+    end
     BAND = band_program(parts[2]; source_layout = (u0 = run.u0, p = run.p, var_map = run.var_map),
-                        build_kwargs = (; run.build_kwargs..., materialize_out = EA.DiscreteMaterializer()),
-                        form = :inplace,
-                        cache = setup_cache("band program", MODEL, GRID_MP; extra = (; part = 2), say = say),
+                        build_kwargs = band_kw,
+                        form = :inplace, doc_transform = band_tf,
+                        cache = setup_cache("band program", MODEL, GRID_MP; extra = (; part = 2, fj_jac_input = fj_jacin), say = say),
                         data_sources = EA.load_path(MODEL; metaparameters = GRID_MP).data_sources)
+    fj_jacin && FJFluxInputs.link!(BAND.dmJ, run.dms[2], fj_jac_bufs)
     push!(run.dms, BAND.dmJ)
     say(@sprintf("    band program %.1f s (document %.1f, build %.1f, pattern %.1f, scatter %.1f)  %s",
                  time() - tj, BAND.timings.doc, BAND.timings.build, BAND.timings.pattern,
@@ -600,6 +627,7 @@ end
 say("  t_hours  cos_sza     O3_min     O3_mean     O3_max      OH_max     NO2_mean  | rms_int  rms_wall  worst_int @cell_int    wall_s")
 report(T0, u, 0.0); sink_put!(T0, u)
 
+fj_clock_s = 0.0                                  # seconds spent on the column photolysis' evaluation per step
 ts = time(); nT = nC = 0; ok = true; nstep = 0; nbisect = 0
 nrT = 0; nrC = 0                                  # rejected inner steps, transport and chemistry
 t = T0
@@ -611,6 +639,14 @@ while t < T_END - 1e-9
     # halves: the retry exists to get the same map through the solver, not to change
     # the chemistry's or the transport's inputs.
     TFORCE[] = t + (tnext - t) / 2
+    # The column photolysis component (if the model has one) is evaluated once per macro step, for the step's
+    # midpoint: its clock buffer is written and the forcing-derived caches are filled again.
+    if FJ_CLOCK
+        local tc0 = time()
+        run.merged_param["FJColumn.tclock"][1] = TFORCE[]
+        foreach(d -> d.materialize!(), run.dms)
+        global fj_clock_s += time() - tc0
+    end
     res = lie_trotter_solve_bisect(f_trans_run!, fc, u, (t, tnext), run.p, inner_algs;
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
         reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL),
@@ -667,6 +703,7 @@ while t < T_END - 1e-9
     end
 end
 solve_s = time() - ts
+FJ_CLOCK && say(@sprintf("FJCLOCK buffer writes + re-materialization of all discrete caches: %.3f s over %d macro steps (%.4f s per step), inside solve_s", fj_clock_s, nstep, fj_clock_s / max(nstep, 1)))
 if sink !== nothing
     EA.sink_flush!(sink); EA.sink_close!(sink)
     say("  gridded output committed: $ZARR")

@@ -155,7 +155,7 @@ from; see this file's header. Prints one line, HIT or MISS, through `cache.say`.
 """
 function band_program(input; source_layout, model_name = nothing,
                       build_kwargs = NamedTuple(), form::Symbol = :oop, cache = nothing,
-                      data_sources = nothing)
+                      data_sources = nothing, doc_transform = identity)
     vm = Dict{String,Int}(String(k) => Int(v) for (k, v) in source_layout.var_map)
     rownames = first.(sort(collect(vm), by = last))
     n = length(rownames)
@@ -195,6 +195,10 @@ function band_program(input; source_layout, model_name = nothing,
         ED.evaluation_document(input; wrt = :states, model_name = model_name) :
         ED.evaluation_document(input; wrt = :states, model_name = model_name, data_sources = data_sources)
     fields = String.(fields0)
+    # `doc_transform` edits the evaluation document before it is built (tools/fj_flux_inputs.jl: the
+    # photolysis component's 18 fluxes as inputs). The pattern below is taken from `input` and is not affected: what the
+    # transform may remove must not depend on a state. A setup cache must be keyed on the transform by the caller.
+    doc = doc_transform(doc)
     tdoc = time() - t0
 
     t1 = time()

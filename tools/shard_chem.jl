@@ -192,6 +192,9 @@ function _gather_lanes!(S::ShardSet, k::Int)
     CapacityChem.gather_geometry!(S.pa[k], S.meta[k], lane_cells; Ap = S.geom.ap, Bp = S.geom.bp,
                                   latp = S.geom.latp, lonp = S.geom.lonp, E = S.geom.E,
                                   lonc = S.geom.lonc, nlon = S.geom.nlon)
+    # the column photolysis component's layer fluxes, re-evaluated by the reference build at each step-clock write
+    isempty(S.meta[k].flux_arrays) ||
+        CapacityChem.gather_fields!(S.pa[k], S.meta[k], lane_cells, flux_reference_fields(S.meta[k].flux_arrays))
     return S.pa[k]
 end
 
@@ -228,7 +231,8 @@ function build_shards(n::Int; executor::ShardExecutor = make_shard_executor())
     for k in 1:n
         vars = Set{String}(infos[k].variables)
         m = (; C = Cs[k], variables = vars, lane_arrays = infos[k].lane_arrays,
-               emis_arrays = infos[k].emis_arrays, lonc = infos[k].lonc)
+               emis_arrays = infos[k].emis_arrays, lonc = infos[k].lonc,
+               flux_arrays = infos[k].flux_arrays)
         push!(metas, m)
         push!(pas, CapacityChem.lane_buffers(m, merged_param, Cs[k]))
     end

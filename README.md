@@ -217,7 +217,27 @@ julia --project=$RESEACT_RXENV run_reseact.jl
   3,798 s at 0.5° × 0.625° (North America box, 94 × 51 × 30), where the photolysis takes 1.1 s of a
   5-minute step of about 9 s. The chemistry part builds in 206 s against 73 s there, and the run
   peaks at 81 GB against 28 GB: ask for 120 GB.
-- Not on this branch yet: the gradient driver (`run_reseact_adjoint.jl`) with the column version.
+
+The column version with the gradient driver takes the same settings and two more:
+
+```bash
+RESEACT_MODEL=$PWD/reseact_fjreal_c3L30.esm RESEACT_FJ_COLUMN=1 RESEACT_PRUNE_UNREAD=FJColumn. \
+ESS_RECURRENCE_GROUP_TEMPORARIES=1 ESS_RECURRENCE_GROUP_FUSE=1 RESEACT_NLEV=30 \
+ESS_OOP_BUFFER_DROP='(^|__)FJColumn\.(?!Fc_)' RESEACT_CAP_NLEV=30 \
+julia --project=$RESEACT_RXENV run_reseact_adjoint.jl
+```
+
+- `ESS_OOP_BUFFER_DROP` (a switch of the same EarthSciAST branch) keeps the component's internal arrays
+  out of the compiled step and reverse programs, which read only its 18 layer fluxes.
+  `RESEACT_CAP_NLEV=30` is for chemistry workers (`RESEACT_ADJ_SHARDS`): their document is loaded at
+  the level count the model file was generated for.
+- The photolysis reads no model state, so the differentiated programs take its fluxes as given and
+  the gradient with respect to the state and to every parameter outside the photolysis is complete.
+  No derivative is formed with respect to the component's own scalars (the log names them).
+- The photolysis is evaluated at each macro step's forcing time (`RESEACT_FORCING_TIME=midstep`, the
+  default) in the forward pass, the replay and the backward sweep; with workers the driver sends
+  them the fluxes with the other lane inputs.
+- `RESEACT_SUBCYCLE` and `RESEACT_BUCKET` refuse a model with the component.
 
 ### The compiled right-hand side
 

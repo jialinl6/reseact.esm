@@ -266,6 +266,8 @@ end
 function build_rung(docCAP0, C::Int, spnames::Vector{String}, geom,
                     cells::Vector{NTuple{3,Int}}; say = say)
     cd, meta = CapacityChem.capacity_doc(docCAP0, C; say = say)
+    isempty(meta.flux_arrays) || error("RESEACT_SUBCYCLE / RESEACT_BUCKET do not refresh the layer fluxes of the " *
+        "column photolysis component; run a model with FJColumn without them (plain or RESEACT_ADJ_SHARDS)")
     pa  = CapacityChem.lane_buffers(meta, merged_param, C)
     ca  = Dict{String,Any}(k => v for (k, v) in merged_const if k in meta.variables)
     ovc = Dict{String,Float64}(k => v for (k, v) in ov if k in meta.variables)

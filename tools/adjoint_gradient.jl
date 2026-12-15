@@ -408,6 +408,10 @@ FORCING_MID && MACRO_DT > 600 &&
 validate_reseact(MODEL; metaparameters = GRID_MP, say = say)
 const BINSP = (SUBCYCLE || BUCKETK > 0 || SHARDS > 0) ? EA.BuildInspection() : nothing
 fo = Vector{Any}(undef, 2); dms = Vector{Any}(undef, 2)
+# the column photolysis component's step clock (a model that mounts FJColumn): see the build and `set_fj_clock!` below
+const FJ_CLOCK = Ref(false)
+const FJ_CLOCK_CUR = Ref(NaN)
+const FJ_CLOCK_STAT = [0.0, 0.0, 0.0]  # seconds, count, seconds of these sending the lanes to the workers
 u0 = p = var_map = nothing
 merged_param = Dict{String,Any}(); discrete = Dict{String,Any}()
 ff = nothing
@@ -426,6 +430,9 @@ Logging.with_logger(Logging.NullLogger()) do
     promoted = EA.promoted_array_names(pre, flat)
     splitparts = split_system(flat, stencil_following_rule(flat); nparts = 2)
     docs  = [index_promoted_refs_by_loop!(EA.flattened_to_esm(pt), promoted) for pt in splitparts]
+    # RESEACT_PRUNE_UNREAD: see split_common.jl
+    isempty(get(ENV, "RESEACT_PRUNE_UNREAD", "")) ||
+        foreach(d -> prune_unread_observeds!(d, ENV["RESEACT_PRUNE_UNREAD"]; say = say), docs)
     f0 = reseact_forcing(CHEMDIR; ndays = NDAYS, res = SLICE.res)
     ff = merge(f0, (; const_arrays = GridResize.slice_hybrid_coefs(f0.const_arrays, NLEV_EFF)))
     merged_const = Dict{String,Any}(String(k) => v for (k, v) in ff.const_arrays)
@@ -440,6 +447,12 @@ Logging.with_logger(Logging.NullLogger()) do
     ov = Dict{String,Float64}(String(k) => Float64(v) for (k, v) in ff.parameters)
     merge!(ov, Dict{String,Float64}(k => Float64(v) for (k, v) in SLICE.parameters))
     check_epoch(ov)
+    # the step-clock buffer of the column photolysis component (a model that mounts FJColumn): `chem_theta`
+    # below writes each macro step's forcing time into it
+    if haskey(docs[2]["models"]["Flattened"]["variables"], "FJColumn.tclock")
+        merged_param["FJColumn.tclock"] = [T0 + MACRO_DT / 2]
+        FJ_CLOCK[] = true
+    end
     bind_unread_data!(ov, docs, merged_const, merged_param; say = say)
     for i in 1:2
         dms[i] = EA.DiscreteMaterializer()
@@ -486,6 +499,7 @@ include(joinpath(RXDIR, "rx_sym_block_jac.jl"))
 using .RxSymBlockJac
 include(joinpath(REPO, "tools", "rx_rhs.jl"))   # the compiled-RHS seam
 include(joinpath(REPO, "tools", "rx_band_program.jl"))   # jac=:sym's band program
+include(joinpath(REPO, "tools", "fj_flux_inputs.jl"))    # the column photolysis fluxes as inputs of the band program
 say(rx_rhs_banner())
 
 host_bufs = [rx_bufs(fo[i]) for i in 1:2]
@@ -529,6 +543,23 @@ const SYMJAC = JACMODE === :sym
 PLAN = gjbJ = host_bufsJ = dev_bufsJ = BAND = nothing
 if SYMJAC
     tj = time()
+    # With the column photolysis component in the model the band program takes its 18 layer fluxes as inputs
+    # instead of building and evaluating a second copy of the column solver (tools/fj_flux_inputs.jl; as
+    # run_reseact.jl does).
+    fj_jacin = FJ_CLOCK[]
+    fj_jac_bufs = Dict{String,Array{Float64}}()
+    band_pa = merged_param
+    band_tf = identity
+    if fj_jacin
+        for nm in sort!(String[k for k in keys(dms[2].caches) if occursin(r"^FJColumn\.Fc_\d+$", k)])
+            fj_jac_bufs[nm] = copy(dms[2].caches[nm])
+        end
+        length(fj_jac_bufs) == 18 || error("the chemistry part holds $(length(fj_jac_bufs)) of the 18 fields FJColumn.Fc_<band>")
+        band_pa = merge(merged_param, fj_jac_bufs)
+        band_tf = d -> (cut = FJFluxInputs.cut!(d; say = say);
+                        sort(cut) == sort!(collect(keys(fj_jac_bufs))) || error("the Jacobian document's flux names are not the chemistry part's");
+                        d)
+    end
     BAND = Logging.with_logger(Logging.NullLogger()) do
         # The layout is the part-2 build from the block above: same split part,
         # same overrides/const_arrays/param_arrays, which is the contract
@@ -536,12 +567,14 @@ if SYMJAC
         # out over. (`var_map` is asserted identical across the two parts there.)
         band_program(splitparts[2]; source_layout = (u0 = u0, p = p, var_map = var_map),
             build_kwargs = (; parameter_overrides = ov, const_arrays = merged_const,
-                              param_arrays = merged_param,
+                              param_arrays = band_pa,
                               materialize_out = EA.DiscreteMaterializer()),
+            doc_transform = band_tf,
             # EarthSciASTDiff 0.6: a FlattenedSystem carries no data_sources, so the data-fed parameters' sources
             # come from the model document (as run_reseact.jl passes them)
             data_sources = EA.load_path(MODEL; metaparameters = GRID_MP).data_sources)
     end
+    fj_jacin && FJFluxInputs.link!(BAND.dmJ, dms[2], fj_jac_bufs)
     say(@sprintf("  band program %.1f s (document %.1f, build %.1f, pattern %.1f, scatter %.1f)   %s",
                  time() - tj, BAND.timings.doc, BAND.timings.build, BAND.timings.pattern,
                  BAND.timings.scatter, BAND))
@@ -625,8 +658,42 @@ gJ = SYMJAC ? ((u, th, t) -> block_jac(PLAN, gjbJ(gather_uj(PLAN, u), th.p, _tch
 # active like the bufs, and its gradient is discarded with theirs; dJ/dp is the
 # same either way.
 _with_tf(th::NamedTuple, tf) = FORCING_MID ? merge(th, (tf = tf,)) : th
+# Every chemistry program of a macro step is handed `chem_theta(THC, <the step's forcing time>)`, so this is the one
+# place that sees each step's forcing time before its programs run. A model with the column photolysis component
+# (FJColumn) has a step-clock buffer: the time is written into it, every forcing-derived array is re-evaluated (the
+# column photolysis among them) and the buffers are pushed to the device. Without the component nothing happens.
+# The photolysis reads no state, so the differentiated programs take its 18 layer fluxes as given.
+"The reference build's current arrays of the named fields of the column photolysis (the chemistry workers' lane inputs)."
+flux_reference_fields(names) = Dict{String,Any}(nm => dms[2].caches[nm] for nm in names)
+"""
+Re-evaluate every forcing-derived array at the present buffer values (the column photolysis among them: its clock is
+such a buffer), copy the buffers to the device and, with chemistry workers, send them their lanes.
+"""
+function fj_reeval!()
+    foreach(d -> d.materialize!(), dms)
+    SYMJAC && BAND.dmJ.materialize!()
+    push_forcing!()
+    # the chemistry workers read the 18 layer fluxes as lane buffers (capacity_chem.jl, 5b): send them the re-evaluated
+    # fields. (The first calls come before the workers exist; their build gathers the lanes itself.)
+    if SHARDS > 0 && isdefined(@__MODULE__, :SHARD) && SHARD !== nothing
+        ts = time(); shard_refresh_all!(SHARD); FJ_CLOCK_STAT[3] += time() - ts
+    end
+    return nothing
+end
+function set_fj_clock!(tf::Float64)
+    FJ_CLOCK[] || return nothing
+    isnan(tf) && error("the column photolysis is evaluated at each macro step's forcing time: run with " *
+                       "RESEACT_FORCING_TIME=midstep (the default)")
+    tf != FJ_CLOCK_CUR[] || return nothing
+    tr = time()
+    merged_param["FJColumn.tclock"][1] = tf
+    fj_reeval!()
+    FJ_CLOCK_CUR[] = tf
+    FJ_CLOCK_STAT[1] += time() - tr; FJ_CLOCK_STAT[2] += 1
+    return nothing
+end
 chem_theta(th::NamedTuple, tf::Float64) =
-    FORCING_MID ? _with_tf(th, RX.ConcreteRNumber(tf)) : th
+    (set_fj_clock!(tf); FORCING_MID ? _with_tf(th, RX.ConcreteRNumber(tf)) : th)
 # the forcing time of macro step [t0, t1], one for both halves; NaN when neither
 # half is midstep, where nothing reads it
 tforce(t0::Float64, t1::Float64) = (FORCING_MID || TRANSPORT_MID) ? (t0 + t1) / 2 : NaN
@@ -648,6 +715,11 @@ const THTX = trans_theta(THT, tforce(T0, T0 + MACRO_DT))
 
 # every entry of `p` must be a runtime scalar; the gradient vector IS `keys(p)`.
 const PNAMES = Tuple(sort(collect(keys(p))))
+let fjp = [String(k) for k in PNAMES if startswith(String(k), "FJColumn.")]
+    # the column photolysis is evaluated outside the differentiated programs (it reads no state): the sweep forms no
+    # derivative with respect to the component's own scalars
+    (FJ_CLOCK[] && !isempty(fjp)) && say("  column photolysis: dJ/d of its own scalars is not formed (reported as 0): " * join(fjp, ", "))
+end
 for k in PNAMES
     getfield(p, k) isa Number ||
         error("p.$k is a $(typeof(getfield(p, k))), not a scalar -- the gradient " *
@@ -1997,4 +2069,6 @@ if !isempty(MORE_T0)
         run_more_window!(i + 1, t0w)
     end
 end
+FJ_CLOCK[] && say(@sprintf("FJCLOCK step-clock writes with re-evaluation of every forcing-derived array: %d in %.2f s (%.4f s each), of which %.2f s sending the workers their lanes",
+                           Int(FJ_CLOCK_STAT[2]), FJ_CLOCK_STAT[1], FJ_CLOCK_STAT[1] / max(FJ_CLOCK_STAT[2], 1), FJ_CLOCK_STAT[3]))
 say("DONE $LABEL")

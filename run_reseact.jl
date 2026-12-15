@@ -646,7 +646,24 @@ fc = SciMLBase.ODEFunction(f_chem_run!; jac = jac_run!, jac_prototype = mkjp(), 
 # method of the MTK paper version (there with a sparse factorisation per cell and each cell's own step sizes;
 # here on the block-diagonal system of all cells, with one step size for all of them).
 const CHEM_ALG = lowercase(get(ENV, "RESEACT_CHEM_ALG", "rosenbrock23"))
-chem_alg = CHEM_ALG == "rosenbrock23" ? OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU) :
+# RESEACT_CHEM_JAC_GTOL (rosenbrock23 only): how long the chemistry keeps a Jacobian. The solver library treats
+# Rosenbrock23 as a W-method (its order does not rest on an exact Jacobian) and can reuse the Jacobian from one
+# attempt to the next (OrdinaryDiffEqDifferentiation 2.9.0, `_rosenbrock_jac_reuse_decision`). As that code runs
+# for this method, a new Jacobian is made: at the first attempt of every chemistry half (the state was changed
+# from outside), after every rejected attempt, and whenever the step size differs from the step size at which the
+# kept Jacobian was made by more than the fraction GTOL (|dt / dt_J - 1| > GTOL). The library's `max_jac_age` has
+# no effect in this version (its counter is reset at every accepted step), so it is not offered here.
+# Default 0.03 = the library's default and the constructor call as before: nothing changes (a Jacobian is then
+# kept only across attempts of nearly equal step size). `inf` = one Jacobian per chemistry half plus one per
+# rejection. W = J - I/(g dt) is rebuilt and factorised at every attempt in all cases, and the error test is
+# unchanged; with a kept Jacobian the numbers differ from a run that makes one at every attempt.
+const CHEM_JAC_GTOL = parse(Float64, get(ENV, "RESEACT_CHEM_JAC_GTOL", "0.03"))
+(CHEM_JAC_GTOL > 0 && !isnan(CHEM_JAC_GTOL)) || error("RESEACT_CHEM_JAC_GTOL must be positive (or inf), got $CHEM_JAC_GTOL")
+(CHEM_JAC_GTOL == 0.03 || CHEM_ALG == "rosenbrock23") || error("RESEACT_CHEM_JAC_GTOL is set up for rosenbrock23 only")
+chem_alg = CHEM_ALG == "rosenbrock23" ?
+               (CHEM_JAC_GTOL == 0.03 ? OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU) :
+                    OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU, max_jac_age = 20,
+                                                          jac_reuse_gamma_tol = CHEM_JAC_GTOL)) :
            CHEM_ALG == "trbdf2"       ? OrdinaryDiffEqSDIRK.TRBDF2(autodiff = false, linsolve = LU) :
            error("RESEACT_CHEM_ALG must be rosenbrock23 or trbdf2, got $CHEM_ALG")
 # RESEACT_TRANS_ALG: the method of the transport half. ssprk43 (the default: nothing changes) is adaptive, with
@@ -665,6 +682,8 @@ say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: " *
      uppercase(TRANS_ALG) * ", one fixed step per macro step, no error control (RESEACT_TRANS_ALG)"))
 say("    chemistry W = J - I/(g dt): " * (W_BUILD == "threaded" ? "built in one threaded pass over the blocks (RESEACT_W_BUILD=threaded)" :
                                                               "built by the solver library, one thread (RESEACT_W_BUILD=generic)"))
+say("    chemistry Jacobian: " * (CHEM_JAC_GTOL == 0.03 ? "kept only across attempts of nearly equal step size, the library's default (RESEACT_CHEM_JAC_GTOL=0.03)" :
+    "kept until the step size differs by more than the fraction $CHEM_JAC_GTOL from the one it was made at, a rejection, or the next chemistry half (RESEACT_CHEM_JAC_GTOL)"))
 say("    chemistry attempt's vector arithmetic: " * (CHEM_STEP == "threaded" ? "the library's Rosenbrock23 routine copied, its passes on Polyester's pool (RESEACT_CHEM_STEP=threaded)" :
                                                     "the solver library's routine, one thread (RESEACT_CHEM_STEP=library)"))
 inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)

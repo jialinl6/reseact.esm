@@ -213,12 +213,458 @@ const RTOL, ATOL, ATOL_T = 1e-4, 1e-9, 1e-6
 # so nothing changes when it is unset). GEOS-Chem's own chemistry runs at 1e-2
 # (fullchem_mod.F90: RTOL = 1e-2 * KppTolScale). The transport half keeps RTOL.
 const RTOL_CHEM = parse(Float64, get(ENV, "RESEACT_RTOL_CHEM", string(RTOL)))
+# RESEACT_RTOL_TRANS: relative tolerance of the transport half (default = RTOL = 1e-4, so nothing changes when
+# it is unset). The transport's adaptive solver takes more than one step per 300 s macro step, and rejects
+# steps, where a whole 300 s step misses this tolerance (0.5 x 0.625 in July: 1.5 steps and 0.4 rejections per
+# macro step, four right-hand-side calls each). The MTK paper version steps its transport once per macro step
+# with no error control at all.
+const RTOL_TRANS = parse(Float64, get(ENV, "RESEACT_RTOL_TRANS", string(RTOL)))
+# RESEACT_ATOL_CHEM: absolute tolerance of the chemistry half, in the species' own unit (ppb). Default = ATOL
+# (1e-9), so nothing changes when it is unset. The MTK paper version passes no absolute tolerance to its
+# chemistry solver, which then takes the solver library's default, 1e-6; GEOS-Chem's is 1e-2 molec/cm3, which
+# is far below either, so there the relative tolerance decides everywhere.
+const ATOL_CHEM = parse(Float64, get(ENV, "RESEACT_ATOL_CHEM", string(ATOL)))
 # GENERIC LU, not LUFactorization: on the BlockDiagonal W, LUFactorization calls
 # the non-mutating lu(W), which copies every cell's block into a fresh result one
 # block at a time; GenericLUFactorization reaches EarthSciMLBase's fused
 # generic_lufact!, which factors the blocks in place, threaded. Same step counts,
 # digest equal to round-off, 16% off the CONUS time loop.
 const LU = LinearSolve.GenericLUFactorization()
+# RESEACT_W_BUILD: how the chemistry method builds its matrix W = J - I/(g dt) from the Jacobian, once per attempt.
+# generic (default, as before) = the solver library's own routine: a plain copy of J into W (194 MB at 143,820
+# cells) and then the diagonal, both on one thread. threaded = the same two things in one pass over the cells'
+# blocks on Polyester's worker pool. Same arithmetic per entry, so the same numbers.
+const W_BUILD = lowercase(get(ENV, "RESEACT_W_BUILD", "generic"))
+W_BUILD in ("generic", "threaded") || error("RESEACT_W_BUILD must be generic or threaded, got $W_BUILD")
+const _W_DEFER = Ref(false)    # true only inside a fused chemistry attempt (RESEACT_CHEM_STEP=fused), which builds W itself
+if W_BUILD == "threaded"
+    POLYESTER_OK || error("RESEACT_W_BUILD=threaded needs Polyester")
+    @eval function OrdinaryDiffEqRosenbrock.OrdinaryDiffEqDifferentiation.jacobian2W!(
+            W::BlockDiagonal{T, Array{T, 3}}, mass_matrix::UniformScaling, dtgamma::Number,
+            J::BlockDiagonal{T, Array{T, 3}})::Nothing where {T}
+        _W_DEFER[] && return nothing
+        Wd = W.data; Jd = J.data
+        size(Wd) == size(Jd) || throw(DimensionMismatch("jacobian2W!: W and J differ in size"))
+        n = W.n; nn = n * n
+        λ = -mass_matrix.λ; invdtgamma = inv(dtgamma)       # as the library: W[i, i] = muladd(λ, 1/(g dt), J[i, i])
+        Polyester.@batch for b in 1:size(Wd, 3)
+            off = (b - 1) * nn
+            @inbounds @simd for k in (off + 1):(off + nn)
+                Wd[k] = Jd[k]
+            end
+            @inbounds for i in 1:n
+                Wd[i, i, b] = muladd(λ, invdtgamma, Jd[i, i, b])
+            end
+        end
+        return nothing
+    end
+end
+
+# RESEACT_CHEM_STEP: who does the vector arithmetic of one Rosenbrock23 attempt (the stage states, the right-hand
+# sides of the three linear solves, the error estimate and its scaling). library (default, as before) = the solver
+# library's routine: about a dozen passes over the whole state, each on one thread (at 143,820 cells that is the
+# larger part of the solver's own work). threaded = the same routine (OrdinaryDiffEqRosenbrock 1.31.1,
+# `perform_step!` for Rosenbrock23 with the identity mass matrix, copied statement by statement) with those passes
+# on Polyester's worker pool, neighbouring passes merged into one loop. Every entry is computed by the same scalar
+# expression under the library's own `@muladd`; the Jacobian, W, the three linear solves, the error norm and the
+# step-size control around the attempt are the library's calls as before. Same arithmetic per entry, so the same
+# numbers. The linear solver's solution vector is the cache's `tmp` (the library builds it so), which the passes
+# below read and overwrite entry by entry exactly as the library's statements do in sequence.
+# fused = threaded, and in addition the linear algebra of the attempt goes cell by cell inside the same passes:
+# pass A builds a cell's W from its Jacobian block, factorises it, does the first solve and the first stage; pass B
+# the second solve with its right-hand side and the second stage; pass C the third solve with its right-hand side
+# and the error estimate. A cell's 13 x 13 block is then read and written once per pass while it is in the
+# thread's cache, instead of in separate sweeps over all blocks (W build, factorisation, each solve). The factors
+# and pivots are written where the library keeps them (W itself and the linear solver's pivot array), by the same
+# routines it calls per block (LinearSolve.generic_lufact!, BlockDiag.ldiv_factors!); the per-entry expressions
+# are those of `threaded`. Same arithmetic per entry, so the same numbers. Needs RESEACT_W_BUILD=threaded. An
+# attempt this copy does not cover (the first one, before the library has set its factorisation up; a zero
+# pivot) is done by the library's routine. The weights the library computes for iterative linear solvers
+# (`cache.weight`) are not computed: the direct solve does not read them.
+const CHEM_STEP = lowercase(get(ENV, "RESEACT_CHEM_STEP", "library"))
+CHEM_STEP in ("library", "threaded", "fused") || error("RESEACT_CHEM_STEP must be library, threaded or fused, got $CHEM_STEP")
+if CHEM_STEP == "threaded"
+    POLYESTER_OK || error("RESEACT_CHEM_STEP=threaded needs Polyester")
+    pkgversion(OrdinaryDiffEqRosenbrock) == v"1.31.1" ||
+        error("RESEACT_CHEM_STEP=threaded copies the Rosenbrock23 step of OrdinaryDiffEqRosenbrock 1.31.1; this is " *
+              "$(pkgversion(OrdinaryDiffEqRosenbrock)): compare the library's routine with the copy before using it")
+    # slabs of the state per pass: a few per thread, so a slab is long enough to vectorise and short enough to balance
+    @eval const _TS_NB = 4 * Threads.nthreads()
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_weight!(weight, uprev, abstol, reltol, inorm, t)
+        N = length(weight); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi     # the library: calculate_residuals!(weight, fill!(weight, 1), uprev, uprev, ...)
+                weight[i] = OrdinaryDiffEqRosenbrock.calculate_residuals(1.0, uprev[i], uprev[i], abstol, reltol, inorm, t)
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_stage1!(k₁, u, uprev, x, neginvdtγ, dto2)
+        N = length(u); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                k₁[i] = x[i] * neginvdtγ             # @.. veck₁ = vecu * neginvdtγ
+                u[i] = uprev[i] + dto2 * k₁[i]       # @.. u = uprev + dto2 * k₁
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_rhs2!(linsolve_tmp, tmp, f₁, k₁)
+        N = length(tmp); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                tmp[i] = k₁[i]                       # copyto!(tmp, k₁)
+                linsolve_tmp[i] = f₁[i] - tmp[i]     # @.. linsolve_tmp = f₁ - tmp
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_stage2!(k₂, u, uprev, x, k₁, neginvdtγ, dt)
+        N = length(u); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                k₂[i] = x[i] * neginvdtγ + k₁[i]     # @.. veck₂ = vecu * neginvdtγ + veck₁
+                u[i] = uprev[i] + dt * k₂[i]         # @.. u = uprev + dt * k₂
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_rhs3!(linsolve_tmp, fsallast, k₂, f₁, k₁, fsalfirst, dT, c₃₂, dt)
+        N = length(linsolve_tmp); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                linsolve_tmp[i] = fsallast[i] - c₃₂ * (k₂[i] - f₁[i]) - 2(k₁[i] - fsalfirst[i]) + dt * dT[i]
+            end
+        end
+        return nothing
+    end
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _ts_error!(atmp, tmp, k₃, x, k₁, k₂, uprev, u, neginvdtγ, dto6, abstol, reltol, inorm, t)
+        N = length(atmp); nb = min(N, _TS_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                k₃[i] = x[i] * neginvdtγ                         # @.. veck3 = vecu * neginvdtγ
+                tmp[i] = dto6 * (k₁[i] - 2 * k₂[i] + k₃[i])      # @.. tmp = dto6 * (k₁ - 2 * k₂ + k₃)
+                atmp[i] = OrdinaryDiffEqRosenbrock.calculate_residuals(tmp[i], uprev[i], u[i], abstol, reltol, inorm, t)
+            end
+        end
+        return nothing
+    end
+    @eval function OrdinaryDiffEqRosenbrock.perform_step!(
+            integrator,
+            cache::OrdinaryDiffEqRosenbrock.Rosenbrock23Cache{Vector{Float64}, Vector{Float64}, <:Any, <:Any, <:BlockDiagonal},
+            repeat_step = false)
+        (; t, dt, uprev, u, f, p, opts) = integrator
+        (; k₁, k₂, k₃, f₁, fsalfirst, fsallast, dT, W, tmp, linsolve_tmp, atmp, weight, stage_limiter!, step_limiter!) = cache
+        (; c₃₂, d) = cache.tab
+        abstol = opts.abstol; reltol = opts.reltol; inorm = opts.internalnorm
+        # anything this copy does not cover goes to the library's own routine
+        (integrator.f.mass_matrix === I && opts.adaptive && abstol isa Float64 && reltol isa Float64) ||
+            return invoke(OrdinaryDiffEqRosenbrock.perform_step!,
+                          Tuple{Any, OrdinaryDiffEqRosenbrock.Rosenbrock23Cache, Any}, integrator, cache, repeat_step)
+        dtγ = dt * d
+        neginvdtγ = -inv(dtγ)
+        dto2 = dt / 2
+        dto6 = dt / 6
+        if repeat_step
+            f(integrator.fsalfirst, uprev, p, t)
+            OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.increment_nf!(integrator.stats, 1)
+        end
+        new_W = OrdinaryDiffEqRosenbrock.calc_rosenbrock_differentiation!(integrator, cache, dtγ, dtγ, repeat_step)
+        _ts_weight!(weight, uprev, abstol, reltol, inorm, t)
+        linres1 = if repeat_step || !new_W
+            OrdinaryDiffEqRosenbrock.dolinsolve(integrator, cache.linsolve; A = nothing,
+                b = OrdinaryDiffEqRosenbrock._vec(linsolve_tmp), du = integrator.fsalfirst, u = u, p = p, t = t,
+                weight = weight, solverdata = (; gamma = dtγ))
+        else
+            OrdinaryDiffEqRosenbrock.dolinsolve(integrator, cache.linsolve; A = W,
+                b = OrdinaryDiffEqRosenbrock._vec(linsolve_tmp), du = integrator.fsalfirst, u = u, p = p, t = t,
+                weight = weight, solverdata = (; gamma = dtγ))
+        end
+        _ts_stage1!(k₁, u, uprev, OrdinaryDiffEqRosenbrock._vec(linres1.u), neginvdtγ, dto2)
+        integrator.stats.nsolve += 1
+        stage_limiter!(u, integrator, p, t + dto2)
+        f(f₁, u, p, t + dto2)
+        OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.increment_nf!(integrator.stats, 1)
+        _ts_rhs2!(linsolve_tmp, tmp, f₁, k₁)
+        linres2 = OrdinaryDiffEqRosenbrock.dolinsolve(integrator, linres1.cache; b = OrdinaryDiffEqRosenbrock._vec(linsolve_tmp))
+        _ts_stage2!(k₂, u, uprev, OrdinaryDiffEqRosenbrock._vec(linres2.u), k₁, neginvdtγ, dt)
+        integrator.stats.nsolve += 1
+        stage_limiter!(u, integrator, p, t + dt)
+        step_limiter!(u, integrator, p, t + dt)
+        f(fsallast, u, p, t + dt)
+        OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.increment_nf!(integrator.stats, 1)
+        _ts_rhs3!(linsolve_tmp, fsallast, k₂, f₁, k₁, fsalfirst, dT, c₃₂, dt)
+        linres3 = OrdinaryDiffEqRosenbrock.dolinsolve(integrator, linres2.cache; b = OrdinaryDiffEqRosenbrock._vec(linsolve_tmp))
+        _ts_error!(atmp, tmp, k₃, OrdinaryDiffEqRosenbrock._vec(linres3.u), k₁, k₂, uprev, u, neginvdtγ, dto6, abstol, reltol, inorm, t)
+        integrator.stats.nsolve += 1
+        integrator.EEst = inorm(atmp, t)
+        cache.linsolve = linres3.cache
+        return nothing
+    end
+end
+if CHEM_STEP == "fused"
+    POLYESTER_OK || error("RESEACT_CHEM_STEP=fused needs Polyester")
+    W_BUILD == "threaded" || error("RESEACT_CHEM_STEP=fused needs RESEACT_W_BUILD=threaded")
+    pkgversion(OrdinaryDiffEqRosenbrock) == v"1.31.1" ||
+        error("RESEACT_CHEM_STEP=fused copies the Rosenbrock23 step of OrdinaryDiffEqRosenbrock 1.31.1; this is " *
+              "$(pkgversion(OrdinaryDiffEqRosenbrock)): compare the library's routine with the copy before using it")
+    # slabs of cells per pass: a few per thread
+    @eval const _TF_NB = 4 * Threads.nthreads()
+    @eval const _TF_BAD = zeros(Int, _TF_NB)       # per slab: the factorisation's largest return code (0 = no zero pivot)
+    # Pass A, per cell: W = J - I/(g dt) (the statements of the threaded W build), its factorisation in place (the
+    # library's per-block call), the first solve (solution in `tmp`, as the library), the first stage.
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _tf_passA!(bad, Wd, Jd, ipiv, pivot, λ, invdtgamma, tmp, linsolve_tmp, k₁, u, uprev, neginvdtγ, dto2)
+        n = size(Wd, 1); nn = n * n; NC = size(Wd, 3); nb = min(NC, _TF_NB)
+        Polyester.@batch for b in 1:nb
+            clo = div((b - 1) * NC, nb) + 1; chi = div(b * NC, nb)
+            worst = 0
+            @inbounds for c in clo:chi
+                off = (c - 1) * nn
+                @simd for k in (off + 1):(off + nn)
+                    Wd[k] = Jd[k]
+                end
+                for i in 1:n
+                    Wd[i, i, c] = muladd(λ, invdtgamma, Jd[i, i, c])
+                end
+                ll = LinearSolve.generic_lufact!(@view(Wd[:, :, c]), pivot, @view(ipiv[:, c]); check = false)
+                abs(ll.info) > abs(worst) && (worst = Int(ll.info))
+                lo = (c - 1) * n + 1; hi = c * n
+                BlockDiag.ldiv_factors!(view(tmp, lo:hi), @view(Wd[:, :, c]), @view(ipiv[:, c]), view(linsolve_tmp, lo:hi))
+                @simd for i in lo:hi
+                    k₁[i] = tmp[i] * neginvdtγ           # @.. veck₁ = vecu * neginvdtγ
+                    u[i] = uprev[i] + dto2 * k₁[i]       # @.. u = uprev + dto2 * k₁
+                end
+            end
+            bad[b] = worst
+        end
+        return nothing
+    end
+    # Pass B, per cell: the right-hand side of the second solve, the solve, the second stage.
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _tf_passB!(Wd, ipiv, tmp, linsolve_tmp, f₁, k₁, k₂, u, uprev, neginvdtγ, dt)
+        n = size(Wd, 1); NC = size(Wd, 3); nb = min(NC, _TF_NB)
+        Polyester.@batch for b in 1:nb
+            clo = div((b - 1) * NC, nb) + 1; chi = div(b * NC, nb)
+            @inbounds for c in clo:chi
+                lo = (c - 1) * n + 1; hi = c * n
+                @simd for i in lo:hi
+                    tmp[i] = k₁[i]                       # copyto!(tmp, k₁)
+                    linsolve_tmp[i] = f₁[i] - tmp[i]     # @.. linsolve_tmp = f₁ - tmp
+                end
+                BlockDiag.ldiv_factors!(view(tmp, lo:hi), @view(Wd[:, :, c]), @view(ipiv[:, c]), view(linsolve_tmp, lo:hi))
+                @simd for i in lo:hi
+                    k₂[i] = tmp[i] * neginvdtγ + k₁[i]   # @.. veck₂ = vecu * neginvdtγ + veck₁
+                    u[i] = uprev[i] + dt * k₂[i]         # @.. u = uprev + dt * k₂
+                end
+            end
+        end
+        return nothing
+    end
+    # Pass C, per cell: the right-hand side of the third solve, the solve, the error estimate and its scaling.
+    @eval OrdinaryDiffEqRosenbrock.@muladd function _tf_passC!(Wd, ipiv, tmp, linsolve_tmp, atmp, fsallast, fsalfirst, f₁, k₁, k₂, k₃, dT, u, uprev,
+                                                               c₃₂, dt, neginvdtγ, dto6, abstol, reltol, inorm, t)
+        n = size(Wd, 1); NC = size(Wd, 3); nb = min(NC, _TF_NB)
+        Polyester.@batch for b in 1:nb
+            clo = div((b - 1) * NC, nb) + 1; chi = div(b * NC, nb)
+            @inbounds for c in clo:chi
+                lo = (c - 1) * n + 1; hi = c * n
+                @simd for i in lo:hi
+                    linsolve_tmp[i] = fsallast[i] - c₃₂ * (k₂[i] - f₁[i]) - 2(k₁[i] - fsalfirst[i]) + dt * dT[i]
+                end
+                BlockDiag.ldiv_factors!(view(tmp, lo:hi), @view(Wd[:, :, c]), @view(ipiv[:, c]), view(linsolve_tmp, lo:hi))
+                @simd for i in lo:hi
+                    k₃[i] = tmp[i] * neginvdtγ                       # @.. veck3 = vecu * neginvdtγ
+                    tmp[i] = dto6 * (k₁[i] - 2 * k₂[i] + k₃[i])      # @.. tmp = dto6 * (k₁ - 2 * k₂ + k₃)
+                    atmp[i] = OrdinaryDiffEqRosenbrock.calculate_residuals(tmp[i], uprev[i], u[i], abstol, reltol, inorm, t)
+                end
+            end
+        end
+        return nothing
+    end
+    @eval function OrdinaryDiffEqRosenbrock.perform_step!(
+            integrator,
+            cache::OrdinaryDiffEqRosenbrock.Rosenbrock23Cache{Vector{Float64}, Vector{Float64}, <:Any, <:Any, <:BlockDiagonal},
+            repeat_step = false)
+        (; t, dt, uprev, u, f, p, opts) = integrator
+        (; k₁, k₂, k₃, f₁, fsalfirst, fsallast, dT, J, W, tmp, linsolve_tmp, atmp, stage_limiter!, step_limiter!) = cache
+        (; c₃₂, d) = cache.tab
+        abstol = opts.abstol; reltol = opts.reltol; inorm = opts.internalnorm
+        lin = cache.linsolve; cv = lin.cacheval
+        # What this copy covers: the identity mass matrix, an adaptive step with scalar tolerances, plain blocks, the
+        # generic LU whose factors live in W itself and whose pivots live in the linear solver's own array (true
+        # once the library has factorised once), solution vector `tmp`, right-hand side `linsolve_tmp`.
+        covered = !repeat_step && integrator.f.mass_matrix === I && opts.adaptive && abstol isa Float64 && reltol isa Float64 &&
+                  W isa BlockDiagonal{Float64, Array{Float64, 3}} && J isa BlockDiagonal{Float64, Array{Float64, 3}} &&
+                  lin.alg isa LinearSolve.GenericLUFactorization && lin.A === W && lin.u === tmp && lin.b === linsolve_tmp &&
+                  !lin.isfresh && cv isa Tuple{BlockDiag.BlockDiagonalLU, Matrix{Int64}} && cv[1].factors === W.data &&
+                  cv[1].ipiv === cv[2] && size(cv[2]) == (size(W.data, 1), size(W.data, 3)) && size(J.data) == size(W.data)
+        covered || return invoke(OrdinaryDiffEqRosenbrock.perform_step!,
+                                 Tuple{Any, OrdinaryDiffEqRosenbrock.Rosenbrock23Cache, Any}, integrator, cache, repeat_step)
+        dtγ = dt * d
+        neginvdtγ = -inv(dtγ)
+        dto2 = dt / 2
+        dto6 = dt / 6
+        _W_DEFER[] = true           # the library's call makes the time derivative and the Jacobian; W is built in pass A
+        new_W = try
+            OrdinaryDiffEqRosenbrock.calc_rosenbrock_differentiation!(integrator, cache, dtγ, dtγ, repeat_step)
+        finally
+            _W_DEFER[] = false
+        end
+        # the library kept W (it does not for this method on a nonlinear problem): its own routine, with the kept factors
+        new_W || return invoke(OrdinaryDiffEqRosenbrock.perform_step!,
+                               Tuple{Any, OrdinaryDiffEqRosenbrock.Rosenbrock23Cache, Any}, integrator, cache, repeat_step)
+        Wd = W.data; ipiv = cv[2]
+        _tf_passA!(_TF_BAD, Wd, J.data, ipiv, lin.alg.pivot, -integrator.f.mass_matrix.λ, inv(dtγ), tmp, linsolve_tmp, k₁, u, uprev, neginvdtγ, dto2)
+        # a zero pivot in some cell: the library's routine does the whole attempt again (it rebuilds W from the Jacobian)
+        any(!=(0), _TF_BAD) && return invoke(OrdinaryDiffEqRosenbrock.perform_step!,
+                                             Tuple{Any, OrdinaryDiffEqRosenbrock.Rosenbrock23Cache, Any}, integrator, cache, repeat_step)
+        integrator.stats.nsolve += 1
+        stage_limiter!(u, integrator, p, t + dto2)
+        f(f₁, u, p, t + dto2)
+        OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.increment_nf!(integrator.stats, 1)
+        _tf_passB!(Wd, ipiv, tmp, linsolve_tmp, f₁, k₁, k₂, u, uprev, neginvdtγ, dt)
+        integrator.stats.nsolve += 1
+        stage_limiter!(u, integrator, p, t + dt)
+        step_limiter!(u, integrator, p, t + dt)
+        f(fsallast, u, p, t + dt)
+        OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.increment_nf!(integrator.stats, 1)
+        _tf_passC!(Wd, ipiv, tmp, linsolve_tmp, atmp, fsallast, fsalfirst, f₁, k₁, k₂, k₃, dT, u, uprev,
+                   c₃₂, dt, neginvdtγ, dto6, abstol, reltol, inorm, t)
+        integrator.stats.nsolve += 1
+        integrator.EEst = inorm(atmp, t)
+        return nothing
+    end
+end
+# RESEACT_CHEM_LOOP: the solver library's own whole-state passes around a chemistry attempt, each on one thread
+# (1,869,660 values at 0.5 x 0.625): the zero time derivative and the first solve's right-hand side
+# (linsolve_tmp = fsalfirst + g dt dT), the per-cell error norm, and between two attempts the copy of the state
+# (uprev <- u) and of its right-hand side (fsalfirst <- fsallast). library (default, unchanged) = as they are.
+# threaded = the same statements on Polyester's pool: every entry by the same expression, and the per-cell norm by
+# the same routine on slabs of whole cells (the largest of the slabs' values is the value over all cells bit for
+# bit: the square root and the division by the number of states keep the order). Same numbers. It acts on
+# Rosenbrock23 with the block-diagonal chemistry only; a case it does not cover goes to the library's routine.
+# `_TL_ON[] = false` switches every one of them back to the library's routine at run time (for a probe that
+# times the two in turn inside one run).
+const CHEM_LOOP = lowercase(get(ENV, "RESEACT_CHEM_LOOP", "library"))
+CHEM_LOOP in ("library", "threaded") || error("RESEACT_CHEM_LOOP must be library or threaded, got $CHEM_LOOP")
+const _TL_ON = Ref(CHEM_LOOP == "threaded")
+if CHEM_LOOP == "threaded"
+    POLYESTER_OK || error("RESEACT_CHEM_LOOP=threaded needs Polyester")
+    (pkgversion(OrdinaryDiffEqRosenbrock) == v"1.31.1" &&
+     pkgversion(OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore) == v"3.33.1" &&
+     pkgversion(OrdinaryDiffEqRosenbrock.OrdinaryDiffEqDifferentiation) == v"2.9.0") ||
+        error("RESEACT_CHEM_LOOP=threaded copies statements of OrdinaryDiffEqRosenbrock 1.31.1, OrdinaryDiffEqCore 3.33.1 and " *
+              "OrdinaryDiffEqDifferentiation 2.9.0; installed: $(pkgversion(OrdinaryDiffEqRosenbrock)), " *
+              "$(pkgversion(OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore)), " *
+              "$(pkgversion(OrdinaryDiffEqRosenbrock.OrdinaryDiffEqDifferentiation)): compare the library's routines with the copies before using it")
+    @eval const _TL_NB = 4 * Threads.nthreads()
+    @eval const _TL_M = zeros(Float64, _TL_NB)
+    @eval function _tl_copy!(dst::Vector{Float64}, src::Vector{Float64})      # copyto!(dst, src)
+        N = length(dst)
+        N == length(src) || throw(DimensionMismatch("_tl_copy!: lengths differ"))
+        nb = min(N, _TL_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                dst[i] = src[i]
+            end
+        end
+        return dst
+    end
+    @eval function _tl_zero!(g::Vector{Float64})                              # fill!(g, 0)
+        N = length(g); nb = min(N, _TL_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                g[i] = 0.0
+            end
+        end
+        return g
+    end
+    # the library's statement (calc_tderivative!, not under @muladd): @.. broadcast = false linsolve_tmp = fsalfirst + dtd1 * dT
+    @eval function _tl_rhs1!(linsolve_tmp::Vector{Float64}, fsalfirst::Vector{Float64}, dtd1::Float64, dT::Vector{Float64})
+        N = length(linsolve_tmp)
+        (N == length(fsalfirst) && N == length(dT)) || throw(DimensionMismatch("_tl_rhs1!: lengths differ"))
+        nb = min(N, _TL_NB)
+        Polyester.@batch for b in 1:nb
+            lo = div((b - 1) * N, nb) + 1; hi = div(b * N, nb)
+            @inbounds @simd for i in lo:hi
+                linsolve_tmp[i] = fsalfirst[i] + dtd1 * dT[i]
+            end
+        end
+        return nothing
+    end
+    @eval function OrdinaryDiffEqRosenbrock.OrdinaryDiffEqDifferentiation.calc_tderivative!(
+            integrator,
+            cache::OrdinaryDiffEqRosenbrock.Rosenbrock23Cache{Vector{Float64}, Vector{Float64}, <:Any, <:Any, <:BlockDiagonal},
+            dtd1, repeat_step)
+        f = integrator.f
+        (_TL_ON[] && SciMLBase.has_tgrad(f) && dtd1 isa Float64) ||
+            return invoke(OrdinaryDiffEqRosenbrock.OrdinaryDiffEqDifferentiation.calc_tderivative!,
+                          Tuple{Any, Any, Any, Any}, integrator, cache, dtd1, repeat_step)
+        (; dT, fsalfirst, linsolve_tmp) = cache
+        repeat_step || f.tgrad(dT, integrator.uprev, integrator.p, integrator.t)
+        _tl_rhs1!(linsolve_tmp, fsalfirst, dtd1, dT)
+        return nothing
+    end
+    # the chemistry solver as the runner builds it: Rosenbrock23, in place, the block-diagonal cache
+    @eval const _TLChemIntegrator = OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.ODEIntegrator{
+        <:OrdinaryDiffEqRosenbrock.Rosenbrock23, true, Vector{Float64},
+        <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any, <:Any,
+        <:OrdinaryDiffEqRosenbrock.Rosenbrock23Cache{Vector{Float64}, Vector{Float64}, <:Any, <:Any, <:BlockDiagonal}}
+    # after an accepted step: uprev <- u (the library: recursivecopy!(integrator.uprev, integrator.u))
+    @eval function OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.update_uprev!(integrator::_TLChemIntegrator)
+        C = OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore
+        (_TL_ON[] && !C.alg_extrapolates(integrator.alg) && integrator.uprev isa Vector{Float64}) ||
+            return invoke(C.update_uprev!, Tuple{Any}, integrator)
+        _tl_copy!(integrator.uprev, integrator.u)
+        return nothing
+    end
+    # after an accepted step: fsalfirst <- fsallast, in exactly the case in which the library copies (its own
+    # conditions, by its own functions); every other case is the library's routine
+    @eval function OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.update_fsal!(integrator::_TLChemIntegrator)
+        C = OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore
+        plain = _TL_ON[] &&
+                !(C.has_discontinuity(integrator) && C.first_discontinuity(integrator) == integrator.tdir * integrator.t) &&
+                (C.all_fsal(integrator.alg, integrator.cache) || C.get_current_isfsal(integrator.alg, integrator.cache)) &&
+                !(integrator.reeval_fsal || integrator.u_modified ||
+                  (C.isdp8(integrator.alg) && !integrator.opts.calck) ||
+                  (C.only_diagonal_mass_matrix(integrator.alg) && !integrator.opts.adaptive)) &&
+                integrator.fsalfirst isa Vector{Float64} && integrator.fsallast isa Vector{Float64}
+        plain || return invoke(C.update_fsal!, Tuple{Any}, integrator)
+        _tl_copy!(integrator.fsalfirst, integrator.fsallast)
+        return nothing
+    end
+    # the per-cell error norm (op_split.jl, `CellNorm`) on slabs of whole cells; everything else is CellNorm's own
+    @eval struct _TLCellNorm
+        n::OpSplit.CellNorm
+    end
+    @eval (w::_TLCellNorm)(u::Number, t) = w.n(u, t)
+    @eval (w::_TLCellNorm)(u::AbstractArray, t) = w.n(u, t)
+    @eval (w::_TLCellNorm)(f, u::Number, t) = w.n(f, u, t)
+    @eval (w::_TLCellNorm)(f, u, t) = w.n(f, u, t)
+    @eval function (w::_TLCellNorm)(u::Vector{Float64}, t)
+        n = w.n; ns = n.ns; L = length(u); nb = _TL_NB
+        (_TL_ON[] && ns > 0 && L % ns == 0 && L >= ns * nb) || return n(u, t)
+        NC = L ÷ ns; M = _TL_M
+        GC.@preserve u begin
+            Polyester.@batch for b in 1:nb
+                clo = div((b - 1) * NC, nb); chi = div(b * NC, nb)      # cells clo+1 .. chi
+                M[b] = n(unsafe_wrap(Array, pointer(u, clo * ns + 1), (chi - clo) * ns), t)
+            end
+        end
+        m = M[1]
+        @inbounds for b in 2:nb
+            m = max(m, M[b])
+        end
+        return m
+    end
+end
 
 # FastJX's solar chain (NOAA Spencer, as GasChem's FastJX), mirrored here ONLY to
 # label the output rows with the sun angle the run is seeing (FastJX's cosSZA is
@@ -338,21 +784,34 @@ end
 # only contiguous once the state is permuted species-major -> cell-major).
 # --------------------------------------------------------------------------- #
 P = cellmajor_perm(run.var_map)
-f_trans_cm! = cellmajor_rhs(run.funcs[1], P.sm_of_cm)
-f_chem_cm!  = cellmajor_rhs(run.funcs[2], P.sm_of_cm)
+# RESEACT_REORDER: how the state is moved between the solvers' order (cell-major) and the model functions' order
+# (species-major) around every right-hand-side and Jacobian call: two passes over the whole state per
+# right-hand-side call (1.87 million values each at 143,820 cells), one per Jacobian. serial (default, as before)
+# = on one thread. threaded = the same copies, a cell's values per task, on Polyester's worker pool
+# (cellmajor_rhs_blocks; block_sym_jac's gather_on_alg, so under RESEACT_JAC=sym only for the Jacobian). Pure
+# copies of the same values to the same places, so the same numbers.
+const REORDER = lowercase(get(ENV, "RESEACT_REORDER", "serial"))
+REORDER in ("serial", "threaded") || error("RESEACT_REORDER must be serial or threaded, got $REORDER")
+f_trans_cm! = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[1], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
+                                      cellmajor_rhs(run.funcs[1], P.sm_of_cm)
+f_chem_cm!  = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
+                                      cellmajor_rhs(run.funcs[2], P.sm_of_cm)
 # The chemistry W's block LU and solve run on Polyester's worker pool (MapPolyester), the pool EarthSciAST's kernels
 # use: handed to ordinary Julia tasks between those kernels they wait on its spinning workers and run nearly serially.
 # Bit-identical digest, 20% off the CONUS time loop on top of the generic LU. Needs an EarthSciMLBase checkout with
 # MapPolyester (src/map_algorithm.jl + ext/polyester_map.jl; see README). Under sym the Jacobian's per-cell block fill
 # runs on the same map (block_sym_jac).
 jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = MapPolyester()) :
-                JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
+                JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
+                                                 gather_on_alg = REORDER == "threaded") :
                                    block_ad_jac(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester())
 say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
                              JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
                                                 "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
-say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM); transport rtol %.1e atol %.1e",
-    RTOL_CHEM, ATOL, RTOL, ATOL_T))
+say("    state reorder around the model functions: " * (REORDER == "threaded" ?
+    "a cell's values per task on MapPolyester (RESEACT_REORDER=threaded)" : "one thread (RESEACT_REORDER=serial)"))
+say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM, RESEACT_ATOL_CHEM); transport rtol %.1e (RESEACT_RTOL_TRANS) atol %.1e",
+    RTOL_CHEM, ATOL_CHEM, RTOL_TRANS, ATOL_T))
 # RESEACT_SEED_NC: the states a seed file names start from it (tools/seed_state.jl). Done HERE, on the state in
 # the model's own order and before the air mass m(0) is set from the surface pressure below, so the air mass and
 # every state the file does not name start as usual. Not together with a restart.
@@ -410,7 +869,11 @@ o3rng = P.base_pos["SuperFast.O3"]:P.NS:P.N
 ohrng = P.base_pos["SuperFast.OH"]:P.NS:P.N
 no2rng = P.base_pos["SuperFast.NO2"]:P.NS:P.N
 
-tgz(g, u, p, t) = (fill!(g, 0); nothing)   # chem tgrad is zero (autonomous over a step)
+if CHEM_LOOP == "threaded"   # chem tgrad is zero (autonomous over a step)
+    tgz(g, u, p, t) = ((_TL_ON[] && g isa Vector{Float64}) ? _tl_zero!(g) : fill!(g, 0); nothing)
+else
+    tgz(g, u, p, t) = (fill!(g, 0); nothing)
+end
 # WHEN THE CHEMISTRY SEES ITS TIME-DEPENDENT INPUTS. "midstep" (the default) evaluates the
 # time-blended GEOS-FP fields, the sun angle and Fast-JX photolysis, the emissions and the
 # rate constants they feed ONCE per macro step, at its midpoint, for every chemistry RHS
@@ -484,27 +947,74 @@ fc = SciMLBase.ODEFunction(f_chem_run!; jac = jac_run!, jac_prototype = mkjp(), 
 # method of the MTK paper version (there with a sparse factorisation per cell and each cell's own step sizes;
 # here on the block-diagonal system of all cells, with one step size for all of them).
 const CHEM_ALG = lowercase(get(ENV, "RESEACT_CHEM_ALG", "rosenbrock23"))
-chem_alg = CHEM_ALG == "rosenbrock23" ? OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU) :
+# RESEACT_CHEM_JAC_GTOL (rosenbrock23 only): how long the chemistry keeps a Jacobian. The solver library treats
+# Rosenbrock23 as a W-method (its order does not rest on an exact Jacobian) and can reuse the Jacobian from one
+# attempt to the next (OrdinaryDiffEqDifferentiation 2.9.0, `_rosenbrock_jac_reuse_decision`). As that code runs
+# for this method, a new Jacobian is made: at the first attempt of every chemistry half (the state was changed
+# from outside), after every rejected attempt, and whenever the step size differs from the step size at which the
+# kept Jacobian was made by more than the fraction GTOL (|dt / dt_J - 1| > GTOL). The library's `max_jac_age` has
+# no effect in this version (its counter is reset at every accepted step), so it is not offered here.
+# Default 0.03 = the library's default and the constructor call as before: nothing changes (a Jacobian is then
+# kept only across attempts of nearly equal step size). `inf` = one Jacobian per chemistry half plus one per
+# rejection. W = J - I/(g dt) is rebuilt and factorised at every attempt in all cases, and the error test is
+# unchanged; with a kept Jacobian the numbers differ from a run that makes one at every attempt.
+const CHEM_JAC_GTOL = parse(Float64, get(ENV, "RESEACT_CHEM_JAC_GTOL", "0.03"))
+(CHEM_JAC_GTOL > 0 && !isnan(CHEM_JAC_GTOL)) || error("RESEACT_CHEM_JAC_GTOL must be positive (or inf), got $CHEM_JAC_GTOL")
+(CHEM_JAC_GTOL == 0.03 || CHEM_ALG == "rosenbrock23") || error("RESEACT_CHEM_JAC_GTOL is set up for rosenbrock23 only")
+chem_alg = CHEM_ALG == "rosenbrock23" ?
+               (CHEM_JAC_GTOL == 0.03 ? OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU) :
+                    OrdinaryDiffEqRosenbrock.Rosenbrock23(autodiff = false, linsolve = LU, max_jac_age = 20,
+                                                          jac_reuse_gamma_tol = CHEM_JAC_GTOL)) :
            CHEM_ALG == "trbdf2"       ? OrdinaryDiffEqSDIRK.TRBDF2(autodiff = false, linsolve = LU) :
            error("RESEACT_CHEM_ALG must be rosenbrock23 or trbdf2, got $CHEM_ALG")
-say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: SSPRK43, adaptive")
+# RESEACT_TRANS_ALG: the method of the transport half. ssprk43 (the default: nothing changes) is adaptive, with
+# four right-hand-side calls per attempt. ssprk22 (two calls per step; the MTK paper version's transport method,
+# there too one step per macro step) and ssprk33 (three calls) are FIXED-STEP methods: one step per macro step,
+# the whole macro step, with no error estimate, so no rejection and no check on the step either. Needs
+# RESEACT_KEEP_SOLVER=2 with the transport's first-step rule macro (its default). A macro step that fails and
+# is bisected is retried with ssprk43, as before.
+const TRANS_ALG = lowercase(get(ENV, "RESEACT_TRANS_ALG", "ssprk43"))
+const TRANS_FIXED = TRANS_ALG == "ssprk43" ? nothing :
+                    TRANS_ALG == "ssprk22" ? OrdinaryDiffEqSSPRK.SSPRK22() :
+                    TRANS_ALG == "ssprk33" ? OrdinaryDiffEqSSPRK.SSPRK33() :
+                    error("RESEACT_TRANS_ALG must be ssprk43, ssprk22 or ssprk33, got $TRANS_ALG")
+say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: " *
+    (TRANS_FIXED === nothing ? "SSPRK43, adaptive" :
+     uppercase(TRANS_ALG) * ", one fixed step per macro step, no error control (RESEACT_TRANS_ALG)"))
+say("    chemistry W = J - I/(g dt): " * (W_BUILD == "threaded" ? "built in one threaded pass over the blocks (RESEACT_W_BUILD=threaded)" :
+                                                              "built by the solver library, one thread (RESEACT_W_BUILD=generic)"))
+say("    chemistry Jacobian: " * (CHEM_JAC_GTOL == 0.03 ? "kept only across attempts of nearly equal step size, the library's default (RESEACT_CHEM_JAC_GTOL=0.03)" :
+    "kept until the step size differs by more than the fraction $CHEM_JAC_GTOL from the one it was made at, a rejection, or the next chemistry half (RESEACT_CHEM_JAC_GTOL)"))
+say("    chemistry attempt's vector arithmetic: " * (CHEM_STEP == "threaded" ? "the library's Rosenbrock23 routine copied, its passes on Polyester's pool (RESEACT_CHEM_STEP=threaded)" :
+    CHEM_STEP == "fused" ? "the library's Rosenbrock23 routine copied, its passes on Polyester's pool with W, the factorisation and the solves cell by cell inside them (RESEACT_CHEM_STEP=fused)" :
+                                                    "the solver library's routine, one thread (RESEACT_CHEM_STEP=library)"))
+say("    chemistry solver's own whole-state passes (first right-hand side, error norm, copies between attempts): " *
+    (CHEM_LOOP == "threaded" ? "on Polyester's pool (RESEACT_CHEM_LOOP=threaded)" : "the solver library's, one thread (RESEACT_CHEM_LOOP=library)"))
 inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
 # RESEACT_KEEP_SOLVER: 0 (default, as before) = the splitting problem and both solvers are built anew for every
 # macro step, 288 times a simulated day. 1 = built once and re-initialised through the splitting package for every
 # macro step (op_split.jl, `kept_split`). 2 = built once and the two inner solvers driven directly (`direct_split`),
 # which is what makes the first trial step of a macro step a choice:
-# RESEACT_FIRST_DT (with 2 only): macro (default) = each macro step restarts both solvers and first tries the
-# whole macro step, as a fresh build does; last = the solvers go on from the step size proposed when the previous
-# macro step ended (as GEOS-Chem keeps KPP's last step per cell); first = they start from what was proposed after
-# the first accepted step of the previous macro step.
+# RESEACT_FIRST_DT (with 2 only): the first trial step of a macro step, one rule for both solvers or two as
+# "<transport>,<chemistry>". macro (default) = the solver is restarted and first tries the whole macro step, as
+# a fresh build does; last = it goes on from the step size proposed when the previous macro step ended (as
+# GEOS-Chem keeps KPP's last step per cell); first = it starts from what was proposed after the first accepted
+# step of the previous macro step; auto = the solver library's automatic first step from the state the macro
+# step starts from (as the MTK paper version does per cell).
 # RESEACT_STEP_TRACE=<file> (with 2 only): one line per accepted inner step (size, rejected attempts before it).
 const KEEP_MODE = get(ENV, "RESEACT_KEEP_SOLVER", "0")
 KEEP_MODE in ("0", "1", "2") || error("RESEACT_KEEP_SOLVER must be 0, 1 or 2, got $KEEP_MODE")
 const KEEP_SOLVER = KEEP_MODE != "0"
 const DIRECT_SPLIT = KEEP_MODE == "2"
-const FIRST_DT = Symbol(lowercase(get(ENV, "RESEACT_FIRST_DT", "macro")))
-FIRST_DT in (:macro, :last, :first) || error("RESEACT_FIRST_DT must be macro, last or first, got $FIRST_DT")
-(FIRST_DT == :macro || DIRECT_SPLIT) || error("RESEACT_FIRST_DT=$FIRST_DT needs RESEACT_KEEP_SOLVER=2")
+const FIRST_DT = let w = Symbol.(strip.(split(lowercase(get(ENV, "RESEACT_FIRST_DT", "macro")), ',')))
+    length(w) in (1, 2) && all(r -> r in (:macro, :last, :first, :auto), w) ||
+        error("RESEACT_FIRST_DT must be macro, last, first or auto, or two of them as <transport>,<chemistry>; got " *
+              get(ENV, "RESEACT_FIRST_DT", "macro"))
+    (w[1], w[end])
+end
+(FIRST_DT == (:macro, :macro) || DIRECT_SPLIT) || error("RESEACT_FIRST_DT=$(join(FIRST_DT, ',')) needs RESEACT_KEEP_SOLVER=2")
+(TRANS_FIXED === nothing || (DIRECT_SPLIT && FIRST_DT[1] == :macro)) ||
+    error("RESEACT_TRANS_ALG=$TRANS_ALG needs RESEACT_KEEP_SOLVER=2 and the transport's first-step rule macro")
 const STEP_TRACE = get(ENV, "RESEACT_STEP_TRACE", "")
 (isempty(STEP_TRACE) || DIRECT_SPLIT) || error("RESEACT_STEP_TRACE needs RESEACT_KEEP_SOLVER=2")
 const TRACE_IO = isempty(STEP_TRACE) ? nothing : open(STEP_TRACE, "w")
@@ -512,10 +1022,40 @@ const KEPT = KEEP_SOLVER ? Ref{Any}(nothing) : nothing
 say("    solvers: " * (KEEP_MODE == "0" ? "built anew for every macro step" :
                        KEEP_MODE == "1" ? "built once, re-initialised for every macro step (RESEACT_KEEP_SOLVER=1)" :
                        "built once, the two inner solvers driven directly (RESEACT_KEEP_SOLVER=2); first trial " *
-                       "step of a macro step: " *
-                       (FIRST_DT == :macro ? "the macro step, solvers restarted (RESEACT_FIRST_DT=macro)" :
-                        FIRST_DT == :last  ? "the step proposed when the previous macro step ended (RESEACT_FIRST_DT=last)" :
-                                             "the step proposed after the first accepted step of the previous macro step (RESEACT_FIRST_DT=first)")))
+                       "step of a macro step (RESEACT_FIRST_DT; macro = the macro step, solver restarted; last = " *
+                       "proposed when the previous macro step ended; first = proposed after its first accepted " *
+                       "step; auto = the library's automatic first step): transport $(FIRST_DT[1]), chemistry $(FIRST_DT[2])"))
+# RESEACT_CHEM_CONTROL: the chemistry solver's step-size rule after each attempt. damped (default, as before) =
+# the solver library's default for this method, a PI rule: factor = 0.9 / (err^0.35 / err_prev^0.2), which grows
+# the step only as err^-0.15 once the error is steady. standard = factor = 0.9 / err^(1/3), the textbook rule
+# for a third-order error estimate (KPP in GEOS-Chem: FacSafe / Err^(1/ELO)). Both keep the library's limits
+# (at most 10 times larger, at most 5 times smaller per step). Rosenbrock23 only.
+const CHEM_CONTROL = lowercase(get(ENV, "RESEACT_CHEM_CONTROL", "damped"))
+CHEM_CONTROL in ("damped", "standard") || error("RESEACT_CHEM_CONTROL must be damped or standard, got $CHEM_CONTROL")
+(CHEM_CONTROL == "damped" || CHEM_ALG == "rosenbrock23") || error("RESEACT_CHEM_CONTROL=standard is set up for rosenbrock23 only")
+const CHEM_TUNE = CHEM_CONTROL == "damped" ? nothing : function (children)
+    c = children[2].opts.controller
+    c isa OrdinaryDiffEqRosenbrock.OrdinaryDiffEqCore.PIController ||
+        error("RESEACT_CHEM_CONTROL=standard: the chemistry solver's controller is a $(typeof(c)), not the PI rule")
+    c.beta1 = oftype(c.beta1, 1 / 3); c.beta2 = zero(c.beta2)
+    return nothing
+end
+say("    chemistry step-size rule: " * (CHEM_CONTROL == "damped" ? "the library's PI default (RESEACT_CHEM_CONTROL=damped)" :
+                                        "0.9 / err^(1/3) (RESEACT_CHEM_CONTROL=standard)"))
+# RESEACT_CHEM_NORM (with RESEACT_KEEP_SOLVER=2 only): what "the error is within tolerance" means for a chemistry
+# step. domain (default, as before) = the solver library's norm: one root mean square over all states of all
+# cells, so a step passes when the error is within tolerance on average over the domain. cell = the largest of
+# the cells' own root-mean-square errors (op_split.jl, `CellNorm`): a step passes only when every cell is within
+# tolerance, which is what the MTK paper version and KPP guarantee by solving each cell on its own.
+# domain_own = the library's norm on a chemistry solver built by the runner the way `cell` builds it: the same
+# numbers as domain, kept as the check of that build.
+const CHEM_NORM = lowercase(get(ENV, "RESEACT_CHEM_NORM", "domain"))
+CHEM_NORM in ("domain", "domain_own", "cell") || error("RESEACT_CHEM_NORM must be domain, domain_own or cell, got $CHEM_NORM")
+(CHEM_NORM == "domain" || DIRECT_SPLIT) || error("RESEACT_CHEM_NORM=$CHEM_NORM needs RESEACT_KEEP_SOLVER=2")
+const CHEM_NORM_ARG = CHEM_NORM == "domain" ? nothing : CHEM_NORM == "domain_own" ? :default :
+                      CHEM_LOOP == "threaded" ? _TLCellNorm(OpSplit.CellNorm(P.NS)) : OpSplit.CellNorm(P.NS)
+say("    chemistry error norm: " * (CHEM_NORM == "cell" ? "the largest of the cells' own root-mean-square errors (RESEACT_CHEM_NORM=cell)" :
+                                    "one root mean square over all cells (RESEACT_CHEM_NORM=$CHEM_NORM)"))
 # Forcing refresh at cadence boundaries: rewrite the live buffers in
 # run.merged_param from the discrete providers at time t, then rebuild the derived
 # discrete caches -- the functional equivalent of run.cb's affect!, which the
@@ -649,9 +1189,10 @@ while t < T_END - 1e-9
     end
     res = lie_trotter_solve_bisect(f_trans_run!, fc, u, (t, tnext), run.p, inner_algs;
         macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
-        reltols = (RTOL, RTOL_CHEM), abstols = (ATOL_T, ATOL),
+        reltols = (RTOL_TRANS, RTOL_CHEM), abstols = (ATOL_T, ATOL_CHEM), tune = CHEM_TUNE,
         refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
-        direct = DIRECT_SPLIT, first_dt = FIRST_DT, trace = TRACE_IO,
+        direct = DIRECT_SPLIT, first_dt = FIRST_DT, chem_norm = CHEM_NORM_ARG, trans_fixed = TRANS_FIXED,
+        trace = TRACE_IO,
         on_bisect = (a, b) -> (global nbisect += 1;
                                say(@sprintf("    bisecting [%.0f, %.0f]", a, b))))
     # A macro step that did not succeed must NOT be papered over by advancing t:

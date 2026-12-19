@@ -52,6 +52,30 @@ function cellmajor_rhs(f_sm!, sm_of_cm)
     end
 end
 
+# `cellmajor_rhs` with its two reorder passes mapped over the cells on `alg` (`foreach_block`, below): one task
+# copies a cell's NS values, to the same places as the serial loops (the permutation is a bijection, so no two
+# cells write the same place). Pure copies of the same values: the same numbers. With `alg = MapPolyester()` the
+# passes run on Polyester's worker pool, the pool the model's own kernels use.
+function cellmajor_rhs_blocks(f_sm!, sm_of_cm, NS, NC; alg = MapBroadcast())
+    N = NS * NC
+    N == length(sm_of_cm) || error("cellmajor_rhs_blocks: NS*NC=$N != length(sm_of_cm)=$(length(sm_of_cm))")
+    usm = Vector{Float64}(undef, N); dusm = Vector{Float64}(undef, N)
+    return function (du_cm, u_cm, p, t)
+        foreach_block(NC, alg) do c
+            base = (c - 1) * NS
+            @inbounds for i in (base + 1):(base + NS); usm[sm_of_cm[i]] = u_cm[i]; end
+            return nothing
+        end
+        f_sm!(dusm, usm, p, t)
+        foreach_block(NC, alg) do c
+            base = (c - 1) * NS
+            @inbounds for i in (base + 1):(base + NS); du_cm[i] = dusm[sm_of_cm[i]]; end
+            return nothing
+        end
+        return nothing
+    end
+end
+
 # NS-color block-diagonal FD Jacobian for a cell-major pointwise RHS `f_cm!`.
 # Returns (jac_cm!(J,u,p,t) filling a BlockDiagonal, mkjp() building the prototype).
 function block_fd_jac(f_cm!, NS, NC; alg = MapBroadcast())
@@ -160,7 +184,7 @@ end
 # in one serial pass over all entries, so the result is bit-identical to it.
 # Measured on the cluster (CONUS 4x5, 1 day): -11 % of the time loop at 32
 # threads, neutral at 8.
-function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast())
+function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast(), gather_on_alg::Bool = false)
     N = NS * NC
     N == length(sm_of_cm) || error("block_sym_jac: NS*NC=$N != length(sm_of_cm)=$(length(sm_of_cm))")
     length(band.umap) == N || error("block_sym_jac: the band program lifts $(length(band.umap)) states, the runner has $N")
@@ -195,7 +219,15 @@ function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast())
     uj = copy(band.uj); duj = similar(uj)
     NB = NS * NS
     function jac_cm!(J, u_cm, p, t)
-        @inbounds for i in 1:N; uj[jmap[i]] = u_cm[i]; end
+        if gather_on_alg                      # the same copies, a cell's NS values per task (jmap is one-to-one)
+            foreach_block(NC, alg) do c
+                base = (c - 1) * NS
+                @inbounds for i in (base + 1):(base + NS); uj[jmap[i]] = u_cm[i]; end
+                return nothing
+            end
+        else
+            @inbounds for i in 1:N; uj[jmap[i]] = u_cm[i]; end
+        end
         fJ(duj, uj, pJ, t)
         data = J.data
         foreach_block(NC, alg) do c

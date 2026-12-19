@@ -368,6 +368,11 @@ function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
         "GEOSFP.CLOUD" => mk("A3cld", "CLOUD", 5400.0, 10800.0, 8),
         "GEOSFP.PFLCU"   => mk("A3mstE", "PFLCU", 5400.0, 10800.0, 8),
         "GEOSFP.PFLLSAN" => mk("A3mstE", "PFLLSAN", 5400.0, 10800.0, 8))
+    # RESEACT_GEOSFP_A3CLD_EXTRA: further fields of the A3cld collection given a reader, comma separated, e.g.
+    # "QL" for a document that reads cloud liquid water (default: none, nothing changes).
+    for v in split(get(ENV, "RESEACT_GEOSFP_A3CLD_EXTRA", ""), ','; keepempty = false)
+        providers["GEOSFP." * String(strip(v))] = mk("A3cld", String(strip(v)), 5400.0, 10800.0, 8)
+    end
     params = Dict(
         "GEOSFP.t_interp_ref_I3" => 0.0, "GEOSFP.dt_interp_I3" => 10800.0,
         "GEOSFP.t_interp_ref_A3" => 5400.0, "GEOSFP.dt_interp_A3" => 10800.0,
@@ -429,9 +434,21 @@ function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
     nei_url = string("https://gaftp.epa.gov/Air/emismod/2016/v1/gridded/",
                      "monthly_netCDF/2016fh_16j_", nei_sector, "_12US1_month_",
                      lpad(nei_m, 2, '0'), ".ncf")
-    # NEI species -> the SuperFast counterpart is resolved in the .esm; here we
-    # only name the five the coupling needs. FORM feeds SuperFast.CH2O.
-    for sp in ("NO", "NO2", "CO", "ISOP", "FORM")
+    # NEI species -> the chemistry's counterpart is resolved in the .esm; here we
+    # only name the ones the coupling needs. Default: the five of the SuperFast
+    # document (FORM feeds SuperFast.CH2O).
+    # RESEACT_NEI_SPECIES: the inventory species of the merged file given a reader, comma separated.
+    # RESEACT_NEI_ELEVATED: the same for each sector file, "ptegu:NO,NO2;othpt:NO,..." (a sector not named gets
+    # none); unset = the merged file's list in all six sectors, as before.
+    nei_species = String.(strip.(split(get(ENV, "RESEACT_NEI_SPECIES", "NO,NO2,CO,ISOP,FORM"), ','; keepempty = false)))
+    nei_elev_env = get(ENV, "RESEACT_NEI_ELEVATED", "")
+    nei_elev = Dict{String, Vector{String}}()
+    for part in split(nei_elev_env, ';'; keepempty = false)
+        kv = split(part, ':')
+        length(kv) == 2 || throw(ArgumentError("RESEACT_NEI_ELEVATED: cannot read '$part' (want sector:SP,SP)"))
+        nei_elev[String(strip(kv[1]))] = String.(strip.(split(kv[2], ','; keepempty = false)))
+    end
+    for sp in nei_species
         providers["NEI2016Emis.flux_$sp"] = EarthSciIO.const_provider(
             cache, nei_url; format = "netcdf", variables = [sp])
     end
@@ -443,7 +460,7 @@ function reseact_forcing(dir; ndays::Integer = 1, res::AbstractString = "4x5",
                             ("emln_pt_oilgas", "pt_oilgas"), ("emln_othpt", "othpt"),
                             ("emln_cmv_c3_12", "cmv_c3"), ("emln_cmv_c1c2_12", "cmv_c1c2"))
         url_s = replace(nei_url, nei_sector => sector)
-        for sp in ("NO", "NO2", "CO", "ISOP", "FORM")
+        for sp in (isempty(nei_elev_env) ? nei_species : get(nei_elev, short, String[]))
             providers["NEI2016Elevated.flux_$(sp)_$short"] = EarthSciIO.const_provider(
                 cache, url_s; format = "netcdf", variables = [sp])
         end

@@ -62,6 +62,8 @@
 #
 # Env:
 #   RESEACT_MODEL      .esm to run                    (default: repo-root reseact.esm)
+#   RESEACT_CHEM       name of the chemistry system in the document (default "SuperFast"); the digest
+#                      columns are its O3, OH and NO2
 #   RESEACT_LABEL      tag for the RESULT line        (default "reseact")
 #   RESEACT_LON0/LAT0  native GEOS-FP 4x5 slice origin (default 11/29 = CONUS;
 #                      14 with NLON=7 is the old central-US box)
@@ -838,9 +840,11 @@ if !isempty(START_ZARR)
     start_state!(run.u0, run.var_map, START_ZARR, T0; say = say)
     u = run.u0[P.sm_of_cm]
 end
-o3rng = P.base_pos["SuperFast.O3"]:P.NS:P.N
-ohrng = P.base_pos["SuperFast.OH"]:P.NS:P.N
-no2rng = P.base_pos["SuperFast.NO2"]:P.NS:P.N
+# RESEACT_CHEM: the chemistry system's name in the document (default "SuperFast"); the digest reads its O3, OH, NO2.
+const CHEM_NAME = get(ENV, "RESEACT_CHEM", "SuperFast")
+o3rng = P.base_pos[CHEM_NAME * ".O3"]:P.NS:P.N
+ohrng = P.base_pos[CHEM_NAME * ".OH"]:P.NS:P.N
+no2rng = P.base_pos[CHEM_NAME * ".NO2"]:P.NS:P.N
 
 if CHEM_LOOP == "threaded"   # chem tgrad is zero (autonomous over a step)
     tgz(g, u, p, t) = ((_TL_ON[] && g isa Vector{Float64}) ? _tl_zero!(g) : fill!(g, 0); nothing)

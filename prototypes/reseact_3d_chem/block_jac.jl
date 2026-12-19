@@ -184,7 +184,11 @@ end
 # in one serial pass over all entries, so the result is bit-identical to it.
 # Measured on the cluster (CONUS 4x5, 1 day): -11 % of the time loop at 32
 # threads, neutral at 8.
-function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast(), gather_on_alg::Bool = false)
+# lu = :sparse (RESEACT_CHEM_LU=sparse, sparse_block.jl): the blocks are BlockSparse instead of dense: the pattern
+# is the band program's entries (identical in every cell, checked) plus the diagonal and the fill of the LU without
+# pivoting, in a fill-reducing species order; a cell's values are zeroed and filled by slot, the same additions in
+# the same order as the dense fill, so J itself is the same numbers.
+function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast(), gather_on_alg::Bool = false, lu::Symbol = :dense)
     N = NS * NC
     N == length(sm_of_cm) || error("block_sym_jac: NS*NC=$N != length(sm_of_cm)=$(length(sm_of_cm))")
     length(band.umap) == N || error("block_sym_jac: the band program lifts $(length(band.umap)) states, the runner has $N")
@@ -209,6 +213,21 @@ function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast(), gather_on_a
     end
     ord = sortperm(cell)                      # stable: a cell's entries keep their order
     slot = slot0[ord]; off = off0[ord]
+    lu in (:dense, :sparse) || error("block_sym_jac: lu must be :dense or :sparse, got $lu")
+    if lu === :sparse
+        # the pattern: cell 1's (row, column) pairs, read back from the dense offset 1 + ir + ic NS; every entry of
+        # every other cell must land on a slot of it (one pattern for all cells), else stop
+        rcof(o) = ((o - 1) % NS + 1, (o - 1) ÷ NS + 1)
+        pat = BlockSparsePattern(NS, unique(rcof(off0[k]) for k in 1:K if cell[k] == 1))
+        lk = pat.lookup
+        for q in eachindex(off)
+            i, j = rcof(off[q])
+            sq = lk[i, j]
+            sq > 0 || error("block_sym_jac: entry ($i, $j) of cell $(cell[ord[q]]) is outside cell 1's pattern; " *
+                            "RESEACT_CHEM_LU=sparse needs one pattern for all cells")
+            off[q] = sq                       # now the value slot, the same position in every cell's column
+        end
+    end
     cnt = zeros(Int, NC)
     for c in cell; cnt[c] += 1; end
     ptr = [1; 1 .+ cumsum(cnt)]               # block c's entries: ptr[c]:ptr[c+1]-1
@@ -229,6 +248,15 @@ function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast(), gather_on_a
             @inbounds for i in 1:N; uj[jmap[i]] = u_cm[i]; end
         end
         fJ(duj, uj, pJ, t)
+        if lu === :sparse
+            vals = J.vals; m = size(vals, 1)
+            foreach_block(NC, alg) do c
+                @inbounds for i in 1:m; vals[i, c] = 0.0; end
+                @inbounds for q in ptr[c]:(ptr[c + 1] - 1); vals[off[q], c] += duj[slot[q]]; end
+                return nothing
+            end
+            return nothing
+        end
         data = J.data
         foreach_block(NC, alg) do c
             base = (c - 1) * NB
@@ -237,6 +265,10 @@ function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast(), gather_on_a
             return nothing
         end
         return nothing
+    end
+    if lu === :sparse
+        mkjp_s() = BlockSparse(pat, NC, alg)
+        return jac_cm!, mkjp_s
     end
     mkjp() = BlockDiagonal(zeros(NS, NS, NC), alg)   # alg: what its LU and solve map over the cells with
     return jac_cm!, mkjp

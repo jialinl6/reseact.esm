@@ -147,6 +147,7 @@ const RXDIR   = joinpath(REPO, "tools", "reactant_handoff")
 include(joinpath(CHEMDIR, "split_common.jl"))
 include(joinpath(CHEMDIR, "blockdiag_local.jl")); using .BlockDiag
 include(joinpath(CHEMDIR, "block_jac.jl"))
+include(joinpath(CHEMDIR, "sparse_block.jl"))     # BlockSparse: RESEACT_CHEM_LU=sparse
 include(joinpath(RXDIR, "op_split.jl"))
 include(joinpath(REPO, "tools", "grid_resize.jl")); using .GridResize
 include(joinpath(REPO, "tools", "start_state.jl"))
@@ -781,10 +782,31 @@ f_chem_cm!  = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[2], P.sm_of
 # Bit-identical digest, 20% off the CONUS time loop on top of the generic LU. Needs an EarthSciMLBase checkout with
 # MapPolyester (src/map_algorithm.jl + ext/polyester_map.jl; see README). Under sym the Jacobian's per-cell block fill
 # runs on the same map (block_sym_jac).
+# RESEACT_CHEM_LU: how a cell's chemistry matrix is stored and factorised. dense (default, as before) = BlockDiagonal,
+# every block NS x NS, a dense pivoted LU per block. sparse = BlockSparse (sparse_block.jl): one shared pattern (the
+# symbolic Jacobian's entries, the diagonal and the fill of an LU without pivoting, in a fill-reducing species
+# order), a precomputed elimination program per cell, as KPP does in GEOS-Chem. For a large mechanism (GEOS-Chem
+# fullchem: 272 x 272 blocks, 4 % nonzero) the dense blocks do not fit at 0.5 x 0.625. Needs RESEACT_JAC=sym (the
+# default). The numbers agree with dense to round-off per solve, not bit for bit (other pivots, other order).
+const CHEM_LU = lowercase(get(ENV, "RESEACT_CHEM_LU", "dense"))
+CHEM_LU in ("dense", "sparse") || error("RESEACT_CHEM_LU must be dense or sparse, got $CHEM_LU")
+(CHEM_LU == "dense" || JACMODE == "sym") || error("RESEACT_CHEM_LU=sparse needs RESEACT_JAC=sym")
 jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = MapPolyester()) :
                 JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
-                                                 gather_on_alg = REORDER == "threaded") :
+                                                 gather_on_alg = REORDER == "threaded",
+                                                 lu = CHEM_LU == "sparse" ? :sparse : :dense) :
                                    block_ad_jac(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester())
+if CHEM_LU == "sparse"
+    let J0 = mkjp(), pat = J0.pat
+        sc = bs_selfcheck(pat)
+        say(@sprintf("    chemistry matrix: sparse per cell (RESEACT_CHEM_LU=sparse): %d x %d blocks, %d structural nonzeros " *
+                     "with the diagonal, %d slots with the fill (%.1f %% of a dense block), %d eliminations and %d updates " *
+                     "per factorisation; %.1f MB per matrix copy; self-check against a dense pivoted LU: %.1e",
+                     pat.n, pat.n, pat.nnz_struct, pat.nnz, 100 * pat.nnz / pat.n^2, length(pat.lpos), length(pat.uij),
+                     sizeof(J0.vals) / 1e6, sc))
+        sc < 1e-8 || error("RESEACT_CHEM_LU=sparse: the self-check of the elimination program failed ($sc)")
+    end
+end
 say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
                              JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
                                                 "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")

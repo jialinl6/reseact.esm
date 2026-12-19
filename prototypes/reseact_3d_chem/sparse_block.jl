@@ -79,17 +79,24 @@ function _bs_min_degree(n::Int, entries)
 end
 
 """
-    BlockSparsePattern(n, entries; order = :mindegree)
+    BlockSparsePattern(n, entries; order = :mindegree, perm = nothing)
 
 `entries`: the (row, column) pairs, original species indices, of the Jacobian's structural nonzeros. The diagonal is
-added. Builds the order, the LU pattern with fill (no pivoting) and the elimination program.
+added. Builds the order, the LU pattern with fill (no pivoting) and the elimination program. `perm`, when given, is
+the species order itself (perm[k] = the original index eliminated k-th; e.g. the Markowitz order of EarthSciASTDiff's
+LaneSparseBlocks plan) and overrides `order`.
 """
-function BlockSparsePattern(n::Int, entries; order::Symbol = :mindegree)
+function BlockSparsePattern(n::Int, entries; order::Symbol = :mindegree, perm = nothing)
     ent = Set{Tuple{Int, Int}}((Int(i), Int(j)) for (i, j) in entries)
     for i in 1:n; push!(ent, (i, i)); end
     nstruct = length(ent)
-    perm = order === :mindegree ? _bs_min_degree(n, ent) : order === :natural ? collect(1:n) :
-           error("BlockSparsePattern: order must be :mindegree or :natural")
+    if perm === nothing
+        perm = order === :mindegree ? _bs_min_degree(n, ent) : order === :natural ? collect(1:n) :
+               error("BlockSparsePattern: order must be :mindegree or :natural")
+    else
+        perm = collect(Int, perm)
+        (length(perm) == n && sort(perm) == 1:n) || error("BlockSparsePattern: perm is not a permutation of 1:$n")
+    end
     iperm = invperm(perm)
     rows = [BitSet() for _ in 1:n]
     for (i, j) in ent; push!(rows[iperm[i]], iperm[j]); end

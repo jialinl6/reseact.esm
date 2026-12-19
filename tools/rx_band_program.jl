@@ -282,6 +282,114 @@ function band_program(input; source_layout, model_name = nothing,
                        (doc = tdoc, build = tbuild, pattern = tpat, scatter = tscat))
 end
 
+# =====================================================================================================================
+# band_program_lanes (RESEACT_BAND=lanes, with RESEACT_CHEM_LU=sparse): the same band build, placed by a PER-CELL
+# TEMPLATE instead of per-entry tables over the whole grid.
+#
+# band_program above computes the pattern (ED.jacobian_pattern over the runner's layout), the Csr scatter plan and
+# its binding, and turns both state maps into Dict{String,Int}: every one is one entry, or one string, per Jacobian
+# entry of every cell. For SuperFast at 0.5 x 0.625 that is 10 million entries; for GEOS-Chem's fullchem mechanism
+# 2,941 entries a cell x 143,820 cells = 423 million, which neither fits a node nor builds in a job (measured slope
+# from earlier 0.5 runs of two smaller mechanisms: about 28 s and 1.5 GB per million entries).
+#
+# For a block-diagonal chemistry every cell has the same entries, so the placement is a template. EarthSciASTDiff's
+# LaneSparseBlocks plan (the KPP-style per-cell layout of its scatter.jl) lists, once, each band's (row state, column
+# state) and the cell shape; EarthSciAST's state layouts (StateLayout: one column-major block per array) give each
+# array's first slot, so band k's value in lane l is at fbase[k] + l - 1 and state s of lane l at sbase[s] + l - 1.
+# Nothing here is made per cell except integer vectors of the state's length.
+#
+# What bind_plan would check per cell (O(entries x cells), with names) is checked here per array instead: every
+# state and every band field is one block over the whole lane domain (lo = 1, hi = the cell shape), the plan's
+# bands are the evaluation document's fields in order (both come from jacobian_bands of the same input), and the
+# runner's and the band model's states are the same names. RESEACT_BAND_CHECK=1 also builds band_program and
+# compares the two Jacobians value by value (small grids only).
+# =====================================================================================================================
+export BandLanes, band_program_lanes
+
+struct BandLanes
+    fJ
+    pJ
+    dmJ
+    fields::Vector{String}
+    uj::Vector{Float64}
+    states::Vector{String}                  # the plan's states (canonical: sorted names)
+    cells::Vector{Int}                      # the lane domain (the common cell shape)
+    bands::Vector{Tuple{String, String}}    # band k: (row state, column state)
+    block_vars::Vector{String}              # the plan's Markowitz block order
+    lu_len::Int                             # length of the plan's LU pattern (fill included)
+    sbase_run::Vector{Int}                  # state s (plan order): runner slot of lane 1
+    sbase_band::Vector{Int}                 # state s: band-model slot of lane 1
+    fbase::Vector{Int}                      # band k: band-model slot of field J_k's lane 1
+    structure::Symbol
+    pmissing::Vector{Symbol}
+    timings::NamedTuple
+end
+
+Base.show(io::IO, b::BandLanes) = print(io,
+    "BandLanes(fields=$(length(b.fields)), NJ=$(length(b.uj)), states=$(length(b.states)), ",
+    "lanes=$(prod(b.cells)) $(Tuple(b.cells)), template entries=$(length(b.bands)), ",
+    "plan LU pattern=$(b.lu_len), structure=$(b.structure)",
+    isempty(b.pmissing) ? "" : ", $(length(b.pmissing)) band parameters not in the runner's p", ")")
+
+function _lane_block_base(L, name::AbstractString, cells::Vector{Int}, what::AbstractString)
+    L isa EA.StateLayout || error("band_program_lanes: the $what layout is a $(typeof(L)), not EarthSciAST's StateLayout")
+    b = EA._layout_block(L, name)
+    b === nothing && error("band_program_lanes: `$name` is not an array of the $what layout")
+    (b.lo == ones(Int, length(cells)) && b.hi == cells) || error(
+        "band_program_lanes: `$name` covers $(b.lo)..$(b.hi) in the $what layout, not the whole lane domain 1..$cells")
+    return b.base
+end
+
+function band_program_lanes(input; source_layout, model_name = nothing,
+                            build_kwargs = NamedTuple(), form::Symbol = :oop, data_sources = nothing)
+    kw = merge(build_kwargs, (; form = form))
+    dmJ = get(build_kwargs, :materialize_out, nothing)
+    t0 = time()
+    doc, fields0 = data_sources === nothing ?
+        ED.evaluation_document(input; wrt = :states, model_name = model_name) :
+        ED.evaluation_document(input; wrt = :states, model_name = model_name, data_sources = data_sources)
+    fields = String.(fields0)
+    tdoc = time() - t0
+
+    t1 = time()
+    tree = length(doc["models"]) > 1
+    json = ED.stable_json(doc)
+    src = EA.load_string(json)
+    fJ, u0J, pJ, _, vmJ = tree ?
+        EA.build_evaluator(EA.flatten(src); kw...) :
+        EA.build_evaluator(src; model_name = "JacobianEval", kw...)
+    dmJ === nothing || dmJ.materialize!()
+    NJ = length(u0J)
+    tbuild = time() - t1
+    pfx = tree ? "JacobianEval." : ""
+
+    t2 = time()
+    plan = ED.scatter_plan(input, ED.LaneSparseBlocks(); model_name = model_name)
+    length(plan.bands) == length(fields) || error(
+        "band_program_lanes: the plan has $(length(plan.bands)) bands, the evaluation document $(length(fields)) fields")
+    cells = collect(Int, plan.cells)
+    states = [String(u) for (u, _) in plan.states]
+    for (u, s) in plan.states
+        collect(Int, s) == cells || error("band_program_lanes: state `$u` has shape $s, the lane domain $cells")
+    end
+    for (k, (u, v, s)) in enumerate(plan.bands)
+        collect(Int, s) == cells || error("band_program_lanes: band $k ($u <- $v) has field shape $s, not the lane domain")
+    end
+    Lrun = source_layout.var_map
+    nl = prod(cells)
+    length(Lrun) == length(states) * nl || error(
+        "band_program_lanes: the runner has $(length(Lrun)) states, the plan $(length(states)) arrays x $nl lanes")
+    sbase_run = [_lane_block_base(Lrun, u, cells, "runner's") for u in states]
+    sbase_band = [_lane_block_base(vmJ, u, cells, "band model's") for u in states]
+    fbase = [_lane_block_base(vmJ, pfx * f, cells, "band model's") for f in fields]
+    allunique(sbase_run) && allunique(sbase_band) || error("band_program_lanes: two states share a block")
+    bands = [(String(u), String(v)) for (u, v, _) in plan.bands]
+    tplan = time() - t2
+    return BandLanes(fJ, pJ, dmJ, fields, zeros(NJ), states, cells, bands, String.(plan.block_vars),
+                     length(plan.lu_pattern), sbase_run, sbase_band, fbase, :block_diagonal,
+                     _pmissing(pJ, source_layout), (doc = tdoc, build = tbuild, pattern = tplan, scatter = 0.0))
+end
+
 end # module
 
 using .RxBandProgram

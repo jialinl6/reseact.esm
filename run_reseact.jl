@@ -746,8 +746,24 @@ say(@sprintf("BUILD %.2f s  nstates=%d", time() - tb, length(run.u0)))
 # parts (document, pattern, scatter) come from the setup cache, keyed as the prepared
 # model is; only the build runs.
 JACMODE == "sym" && include(joinpath(REPO, "tools", "rx_band_program.jl"))
-BAND = nothing
-if JACMODE == "sym"
+# RESEACT_BAND: how the band program's values are placed in the chemistry matrix. csr (default, as before) =
+# band_program: the pattern and the scatter as per-entry tables over the whole grid (and both state maps as
+# Dict{String,Int}), O(entries x cells). lanes = band_program_lanes + block_sym_jac_lanes: one per-cell template
+# from EarthSciASTDiff's LaneSparseBlocks plan, placed by EarthSciAST's per-array state blocks, O(entries); the same
+# band build, the same values. Needs RESEACT_CHEM_LU=sparse (the template places into BlockSparse). For a large
+# mechanism at 0.5 x 0.625 (GEOS-Chem fullchem: 423 million entries over the grid) the csr tables do not fit.
+# RESEACT_BAND_ORDER (lanes only): mindegree (default, as block_sym_jac) or markowitz (the plan's block order).
+# RESEACT_BAND_CHECK=1 (lanes only): also build the csr band program and compare the two chemistry matrices at T0
+# on the start state, value by value; stop if they differ beyond round-off. Small grids only.
+const BAND_MODE = lowercase(get(ENV, "RESEACT_BAND", "csr"))
+BAND_MODE in ("csr", "lanes") || error("RESEACT_BAND must be csr or lanes, got $BAND_MODE")
+const BAND_ORDER = Symbol(lowercase(get(ENV, "RESEACT_BAND_ORDER", "mindegree")))
+const BAND_CHECK = get(ENV, "RESEACT_BAND_CHECK", "0") == "1"
+(BAND_MODE == "csr" || JACMODE == "sym") || error("RESEACT_BAND=lanes needs RESEACT_JAC=sym")
+(BAND_MODE == "csr" || lowercase(get(ENV, "RESEACT_CHEM_LU", "dense")) == "sparse") ||
+    error("RESEACT_BAND=lanes needs RESEACT_CHEM_LU=sparse")
+BAND = nothing; BANDL = nothing
+if JACMODE == "sym" && (BAND_MODE == "csr" || BAND_CHECK)
     tj = time()
     BAND = band_program(parts[2]; source_layout = (u0 = run.u0, p = run.p, var_map = run.var_map),
                         build_kwargs = (; run.build_kwargs..., materialize_out = EA.DiscreteMaterializer()),
@@ -758,6 +774,16 @@ if JACMODE == "sym"
     say(@sprintf("    band program %.1f s (document %.1f, build %.1f, pattern %.1f, scatter %.1f)  %s",
                  time() - tj, BAND.timings.doc, BAND.timings.build, BAND.timings.pattern,
                  BAND.timings.scatter, BAND))
+end
+if JACMODE == "sym" && BAND_MODE == "lanes"
+    tj = time()
+    BANDL = band_program_lanes(parts[2]; source_layout = (u0 = run.u0, p = run.p, var_map = run.var_map),
+                               build_kwargs = (; run.build_kwargs..., materialize_out = EA.DiscreteMaterializer()),
+                               form = :inplace,
+                               data_sources = EA.load_path(MODEL; metaparameters = GRID_MP).data_sources)
+    push!(run.dms, BANDL.dmJ)
+    say(@sprintf("    band program, per-cell template (RESEACT_BAND=lanes) %.1f s (document %.1f, build %.1f, plan %.1f)  %s",
+                 time() - tj, BANDL.timings.doc, BANDL.timings.build, BANDL.timings.pattern, BANDL))
 end
 
 # --------------------------------------------------------------------------- #
@@ -793,6 +819,9 @@ CHEM_LU in ("dense", "sparse") || error("RESEACT_CHEM_LU must be dense or sparse
 (CHEM_LU == "dense" || JACMODE == "sym") || error("RESEACT_CHEM_LU=sparse needs RESEACT_JAC=sym")
 (CHEM_LU == "dense" || CHEM_STEP != "fused") || error("RESEACT_CHEM_STEP=fused factorises dense blocks itself; it does not take RESEACT_CHEM_LU=sparse")
 jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = MapPolyester()) :
+                JACMODE == "sym" && BAND_MODE == "lanes" ?
+                    block_sym_jac_lanes(BANDL, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
+                                        gather_on_alg = REORDER == "threaded", order = BAND_ORDER)[1:2] :
                 JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
                                                  gather_on_alg = REORDER == "threaded",
                                                  lu = CHEM_LU == "sparse" ? :sparse : :dense) :
@@ -806,6 +835,8 @@ if CHEM_LU == "sparse"
                      pat.n, pat.n, pat.nnz_struct, pat.nnz, 100 * pat.nnz / pat.n^2, length(pat.lpos), length(pat.uij),
                      sizeof(J0.vals) / 1e6, sc))
         sc < 1e-8 || error("RESEACT_CHEM_LU=sparse: the self-check of the elimination program failed ($sc)")
+        BAND_MODE == "lanes" && say(@sprintf("    chemistry matrix order %s (RESEACT_BAND_ORDER); for comparison, the plan's own Markowitz LU pattern has %d slots",
+                                             BAND_ORDER, BANDL.lu_len))
     end
 end
 say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
@@ -854,6 +885,48 @@ if JAC_CHECK && JACMODE == "sym"
                      worst, loc, count(!iszero, Js.data), count(!iszero, Ja.data),
                      worst <= 1e-10 ? "PASS" : "FAIL", time() - tc))
         worst <= 1e-10 || error("RESEACT_JAC_CHECK: the symbolic chemistry Jacobian differs from ForwardDiff's by $worst$loc")
+    end
+end
+# RESEACT_BAND_CHECK=1 (with RESEACT_BAND=lanes): the template-placed chemistry matrix against the csr band
+# program's (block_sym_jac, sparse), at T0 on the start state, entry by entry over every cell's structural pattern.
+# Each difference relative to the largest entry of its cell. The two sum a slot's bands in different orders, so a
+# slot with three or more bands may differ in the last bits.
+"Entry-by-entry comparison of two BlockSparse matrices over the union of their structural patterns, each difference relative to the largest |entry| of its cell in `Jc`."
+function band_check_compare(Jl, Jc, NS, NC)
+    pl = Jl.pat; pc = Jc.pat
+    ents = [(i, j) for i in 1:NS, j in 1:NS if pl.lookup[i, j] > 0 || pc.lookup[i, j] > 0]
+    worst = 0.0; nexact = 0; nmiss = 0
+    for c in 1:NC
+        sc = 0.0
+        for (i, j) in ents
+            pc.lookup[i, j] > 0 && (sc = max(sc, abs(Jc.vals[pc.lookup[i, j], c])))
+        end
+        for (i, j) in ents
+            (pl.lookup[i, j] > 0 && pc.lookup[i, j] > 0) || (nmiss += 1; continue)
+            a = Jl.vals[pl.lookup[i, j], c]; b = Jc.vals[pc.lookup[i, j], c]
+            a == b && (nexact += 1)
+            d = abs(a - b); worst = max(worst, d == 0 ? 0.0 : (sc > 0 ? d / sc : Inf))
+        end
+    end
+    return (; nent = length(ents), nexact, worst, nmiss)
+end
+if BAND_CHECK && BAND_MODE == "lanes"
+    let tc = time(), uc = run.u0[P.sm_of_cm]
+        jc!, mkc = block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(), lu = :sparse)
+        Jc = mkc(); jc!(Jc, uc, run.p, T0)
+        other = BAND_ORDER === :mindegree ? :markowitz : :mindegree
+        jo!, mko = block_sym_jac_lanes(BANDL, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(), order = other)
+        ok = true
+        for (nm, jf!, mk) in ((string(BAND_ORDER), jac_cm!, mkjp), (string(other), jo!, mko))
+            Jl = mk(); jf!(Jl, uc, run.p, T0)
+            r = band_check_compare(Jl, Jc, P.NS, P.NC)
+            pass = r.worst <= 1e-14 && r.nmiss == 0
+            ok &= pass
+            say(@sprintf("    RESEACT_BAND_CHECK: lanes (order %s: %d slots with the fill, self-check %.1e) vs csr at T0: %d entries x %d cells, %d values identical, worst |difference| / cell max %.3e; entries in one pattern only %d  %s",
+                         nm, Jl.pat.nnz, bs_selfcheck(Jl.pat), r.nent, P.NC, r.nexact, r.worst, r.nmiss, pass ? "PASS" : "FAIL"))
+        end
+        say(@sprintf("    RESEACT_BAND_CHECK done in %.1f s", time() - tc))
+        ok || error("RESEACT_BAND_CHECK: the template-placed chemistry matrix differs from the csr one")
     end
 end
 # m(0) from the REAL GEOS-FP PS, not a constant -- see hydrostatic_dp.

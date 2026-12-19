@@ -274,6 +274,86 @@ function block_sym_jac(band, sm_of_cm, NS, NC; alg = MapBroadcast(), gather_on_a
     return jac_cm!, mkjp
 end
 
+# block_sym_jac_lanes (RESEACT_BAND=lanes): block_sym_jac's sparse form, placed from the per-cell template of
+# band_program_lanes (tools/rx_band_program.jl) instead of per-entry tables. The runner's cell-major order is
+# decoded from sm_of_cm through the per-state blocks: state s of runner cell c must be state var_of_s[s] in lane
+# lane_of_c[c] for every s and c (one species order in every cell, one lane per cell), else stop. The pattern is the
+# template's (row, column) pairs plus the diagonal and the fill, in the order `order` asks for: :mindegree (as
+# block_sym_jac) or :markowitz (the plan's own block order). Band k's value in a cell goes to its slot with +=, bands
+# in ascending order per slot, after the cell's column is zeroed: the same values as block_sym_jac's sparse form,
+# summed in band order (block_sym_jac sums in its scatter's order; for a slot with three or more bands the last bit
+# may differ). Returns (jac_cm!, mkjp, pattern).
+function block_sym_jac_lanes(bl, sm_of_cm, NS, NC; alg = MapBroadcast(), gather_on_alg::Bool = false,
+                             order::Symbol = :mindegree)
+    N = NS * NC
+    N == length(sm_of_cm) || error("block_sym_jac_lanes: NS*NC=$N != length(sm_of_cm)=$(length(sm_of_cm))")
+    length(bl.states) == NS || error("block_sym_jac_lanes: the template has $(length(bl.states)) states, a runner cell $NS")
+    nl = prod(bl.cells)
+    nl == NC || error("block_sym_jac_lanes: the template has $nl lanes, the runner $NC cells")
+    pb = sortperm(bl.sbase_run); bsort = bl.sbase_run[pb]
+    var_of_s = zeros(Int, NS); lane_of_c = zeros(Int, NC)
+    for c in 1:NC, s in 1:NS
+        sm = sm_of_cm[(c - 1) * NS + s]
+        i = searchsortedlast(bsort, sm)
+        i >= 1 || error("block_sym_jac_lanes: runner slot $sm lies before every state block")
+        v = pb[i]; l = sm - bl.sbase_run[v] + 1
+        1 <= l <= nl || error("block_sym_jac_lanes: runner slot $sm lies outside state $(bl.states[v])'s block")
+        if c == 1
+            var_of_s[s] = v
+        else
+            var_of_s[s] == v || error("block_sym_jac_lanes: runner cell $c holds $(bl.states[v]) at position $s, " *
+                                      "cell 1 holds $(bl.states[var_of_s[s]]): the species order differs between cells")
+        end
+        if s == 1
+            lane_of_c[c] = l
+        else
+            lane_of_c[c] == l || error("block_sym_jac_lanes: runner cell $c spans lanes $(lane_of_c[c]) and $l")
+        end
+    end
+    sort(var_of_s) == 1:NS || error("block_sym_jac_lanes: a runner cell does not hold every state once")
+    sort(lane_of_c) == 1:NC || error("block_sym_jac_lanes: the runner's cells are not the lanes one to one")
+    s_of_var = invperm(var_of_s)
+    idx = Dict(u => i for (i, u) in enumerate(bl.states))
+    ent = [(s_of_var[idx[u]], s_of_var[idx[v]]) for (u, v) in bl.bands]
+    order in (:mindegree, :markowitz) || error("block_sym_jac_lanes: order must be :mindegree or :markowitz")
+    pat = order === :markowitz ?
+        BlockSparsePattern(NS, unique(ent); perm = [s_of_var[idx[u]] for u in bl.block_vars]) :
+        BlockSparsePattern(NS, unique(ent))
+    slot0 = [pat.lookup[i, j] for (i, j) in ent]
+    all(>(0), slot0) || error("block_sym_jac_lanes: a band falls outside the pattern")
+    ordk = sortperm(collect(zip(slot0, eachindex(slot0))))      # by slot, then band: a slot's bands in band order
+    sl = slot0[ordk]; fb0 = bl.fbase[ordk] .- 1                  # value of band k in lane l: duj[fbase[k] - 1 + l]
+    jmap = Vector{Int}(undef, N)
+    for c in 1:NC, s in 1:NS
+        jmap[(c - 1) * NS + s] = bl.sbase_band[var_of_s[s]] + lane_of_c[c] - 1
+    end
+    allunique(jmap) || error("block_sym_jac_lanes: two runner states lift to one band-model slot")
+    fJ, pJ = bl.fJ, bl.pJ
+    uj = copy(bl.uj); duj = similar(uj)
+    function jac_cm!(J, u_cm, p, t)
+        if gather_on_alg
+            foreach_block(NC, alg) do c
+                base = (c - 1) * NS
+                @inbounds for i in (base + 1):(base + NS); uj[jmap[i]] = u_cm[i]; end
+                return nothing
+            end
+        else
+            @inbounds for i in 1:N; uj[jmap[i]] = u_cm[i]; end
+        end
+        fJ(duj, uj, pJ, t)
+        vals = J.vals; m = size(vals, 1)
+        foreach_block(NC, alg) do c
+            l = lane_of_c[c]
+            @inbounds for i in 1:m; vals[i, c] = 0.0; end
+            @inbounds for q in eachindex(sl); vals[sl[q], c] += duj[fb0[q] + l]; end
+            return nothing
+        end
+        return nothing
+    end
+    mkjp_l() = BlockSparse(pat, NC, alg)
+    return jac_cm!, mkjp_l, pat
+end
+
 # `f(c)` for every cell block c in 1:NC. On MapPolyester it runs on Polyester's
 # worker pool through the same map the block LU and solve use; with any other
 # `alg` (MapBroadcast, the default), or when this EarthSciMLBase checkout has no

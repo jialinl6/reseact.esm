@@ -248,7 +248,13 @@ function LinearSolve.init_cacheval(
     return BlockDiag.ArrayInterface.lu_instance(A), Vector{LinearAlgebra.BlasInt}(undef, min(size(A)...))
 end
 
-function LinearSolve.generic_lufact!(A::BlockSparse{T}, pivot, ipiv; check = false) where {T}
+# The pivot argument is typed as LinearSolve's own method types it (Union{RowMaximum, NoPivot, RowNonZero}): with an
+# untyped pivot the solver's call generic_lufact!(W, RowMaximum(), ipiv; check = false) is ambiguous between the two
+# methods. The pivot is ignored (no pivoting, see the header); `nothing` is accepted for direct calls.
+const _BS_PIVOTS = Union{LinearAlgebra.RowMaximum, LinearAlgebra.NoPivot, LinearAlgebra.RowNonZero}
+LinearSolve.generic_lufact!(A::BlockSparse, pivot::_BS_PIVOTS, ipiv; check = false) = _bs_lufact!(A, check)
+LinearSolve.generic_lufact!(A::BlockSparse, pivot::Nothing, ipiv; check = false) = _bs_lufact!(A, check)
+function _bs_lufact!(A::BlockSparse{T}, check::Bool) where {T}
     NC = bs_nblocks(A); infos = zeros(Int, NC); v = A.vals; pat = A.pat
     _bs_foreach(NC, A.alg) do c
         infos[c] = _bs_factor!(v, c, pat)

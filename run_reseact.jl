@@ -791,6 +791,7 @@ f_chem_cm!  = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[2], P.sm_of
 const CHEM_LU = lowercase(get(ENV, "RESEACT_CHEM_LU", "dense"))
 CHEM_LU in ("dense", "sparse") || error("RESEACT_CHEM_LU must be dense or sparse, got $CHEM_LU")
 (CHEM_LU == "dense" || JACMODE == "sym") || error("RESEACT_CHEM_LU=sparse needs RESEACT_JAC=sym")
+(CHEM_LU == "dense" || CHEM_STEP != "fused") || error("RESEACT_CHEM_STEP=fused factorises dense blocks itself; it does not take RESEACT_CHEM_LU=sparse")
 jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = MapPolyester()) :
                 JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
                                                  gather_on_alg = REORDER == "threaded",

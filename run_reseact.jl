@@ -92,6 +92,8 @@
 #                      prepared model and the band program's static parts between runs,
 #                      keyed on the model, the metaparameters, this repo's HEAD and the
 #                      EarthSciAST/Splitter/Diff sources (see setup_cache.jl)
+#   RESEACT_NEI_SECTOR EPA's surface sum that is read (default: mrggrid_withbeis_withrwc, with EPA's
+#                      biogenic sector and wood combustion; mrggrid_nobeis_norwc is the sum without both)
 #   RESEACT_ZARR       gridded output store           (default: none)
 #   RESEACT_SEED_NC    start the states a netCDF seed file names from it (tools/seed_state.jl)
 #   RESEACT_START_ZARR start from the record at T0 of this store, written by an earlier
@@ -711,7 +713,10 @@ let nt = Threads.nthreads(),
 end
 validate_reseact(MODEL; metaparameters = GRID_MP, say = say)
 docs, parts = prepare_split_docs(MODEL; metaparameters = GRID_MP, return_parts = true, say = say)
-ff = reseact_forcing(CHEMDIR; ndays = NDAYS, res = SLICE.res, t0 = T0, tf = T_END)
+# RESEACT_NEI_SECTOR: which of EPA's surface sums is read (the elevated sector files are read beside it either way).
+const NEI_SECTOR = get(ENV, "RESEACT_NEI_SECTOR", "mrggrid_withbeis_withrwc")
+NEI_SECTOR == "mrggrid_withbeis_withrwc" || println("NEI surface file: ", NEI_SECTOR, " (RESEACT_NEI_SECTOR; the default is mrggrid_withbeis_withrwc)")
+ff = reseact_forcing(CHEMDIR; ndays = NDAYS, res = SLICE.res, nei_sector = NEI_SECTOR, t0 = T0, tf = T_END)
 # When NLEV<72 the `lev` axis is shorter than the 72-entry hybrid table; slice the
 # vertical coefs to match (a truncated column, k=1 = surface).
 ff = merge(ff, (; const_arrays = GridResize.slice_hybrid_coefs(ff.const_arrays, NLEV_EFF)))

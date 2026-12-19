@@ -829,9 +829,7 @@ jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = Ma
 if CHEM_LU == "sparse"
     let J0 = mkjp(), pat = J0.pat
         sc = bs_selfcheck(pat)
-        say(@sprintf("    chemistry matrix: sparse per cell (RESEACT_CHEM_LU=sparse): %d x %d blocks, %d structural nonzeros " *
-                     "with the diagonal, %d slots with the fill (%.1f %% of a dense block), %d eliminations and %d updates " *
-                     "per factorisation; %.1f MB per matrix copy; self-check against a dense pivoted LU: %.1e",
+        say(@sprintf("    chemistry matrix: sparse per cell (RESEACT_CHEM_LU=sparse): %d x %d blocks, %d structural nonzeros with the diagonal, %d slots with the fill (%.1f %% of a dense block), %d eliminations and %d updates per factorisation; %.1f MB per matrix copy; self-check against a dense pivoted LU: %.1e",
                      pat.n, pat.n, pat.nnz_struct, pat.nnz, 100 * pat.nnz / pat.n^2, length(pat.lpos), length(pat.uij),
                      sizeof(J0.vals) / 1e6, sc))
         sc < 1e-8 || error("RESEACT_CHEM_LU=sparse: the self-check of the elimination program failed ($sc)")

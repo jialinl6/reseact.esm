@@ -186,6 +186,20 @@ can be declared in either `models` or `reaction_systems`.
   Validate each new model and grid against a reference before using its
   results. The numerical checks to date cover the example configuration.
 
+Forcing providers are selected separately from the solver. List the
+fields the coupled document actually reads, using the variable names
+in the input files. A comma separates fields within a list.
+
+| Environment variable | Meaning when set | Default |
+| --- | --- | --- |
+| `RESEACT_GEOSFP_A3CLD_EXTRA` | Extra GEOS-FP A3cld fields such as `QL` | None |
+| `RESEACT_NEI_SPECIES` | Species in the merged NEI file | `NO,NO2,CO,ISOP,FORM` |
+| `RESEACT_NEI_ELEVATED` | Sector lists such as `ptegu:NO,NO2;othpt:CO` | Merged list in all six sectors |
+
+Quote the elevated list in the shell. Once a nonempty list is supplied,
+omitted sectors supply no fields. The available sector names are
+`ptegu`, `ptnonipm`, `pt_oilgas`, `othpt`, `cmv_c3` and `cmv_c1c2`.
+
 Run the small layout and integration tests from the repository root
 with the same sibling EarthSciMLBase checkout used by the runner.
 

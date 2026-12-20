@@ -1,20 +1,14 @@
-# Independent SuperFast cells, using shared symbolic transport faces and edges.
-# Input and state order are derived from the compiled documents.
-include("shared_faces.jl")
-include("shared_edges.jl")
+# Independent cells. Input and state order come from the compiled documents.
 include("cell_inputs.jl")
 include("ros23.jl")
 
 function validate_cell_mode()
     POLYESTER_OK || error("Independent chemistry requires Polyester")
-    realpath(MODEL) == realpath(joinpath(REPO,"reseact.esm")) ||
-        error("Only the bundled SuperFast document supports independent cells")
-    RES == "0.5x0.625_NA" && GRID_MP["NLON"] == 94 && GRID_MP["NLAT"] == 51 && NLEV_EFF == 30 ||
-        error("The independent-cell option is tested on the 94 × 51 × 30 North America grid")
     MACRO_DT == 300. && SOLVE_SECS > 0 && iszero(rem(SOLVE_SECS, MACRO_DT)) ||
         error("Independent chemistry needs complete 300 s split steps")
     JACMODE == "sym" && !JAC_CHECK || error("Independent chemistry needs the symbolic Jacobian without the grid-only JAC_CHECK")
-    RTOL_CHEM == 1e-2 && ATOL_CHEM == 1e-6 || error("The tested cell tolerances are 1e-2 and 1e-6 ppb")
+    all(x -> isfinite(x) && x > 0, (RTOL_CHEM,ATOL_CHEM)) ||
+        error("Independent chemistry requires positive finite tolerances")
     isempty(get(ENV,"RESEACT_STEP_TRACE","")) || error("STEP_TRACE records shared steps only")
     for (key, expected) in (
             "TRANS_ALG"=>"ssprk22", "FORCING_TIME"=>"midstep", "TRANSPORT_FORCING_TIME"=>"midstep",
@@ -28,11 +22,11 @@ function validate_cell_mode()
         error("CHEM_JAC_GTOL only applies to the shared solver")
 end
 
-function build_cell_split(grid,source,perm,state,transport)
+function build_cell_split(grid,source,perm,state,transport,model)
     cell = mktempdir() do dir
-        cell_model(joinpath(dir, "cell_chem.esm"))
+        cell_model(joinpath(dir, "cell_chem.esm"), model, MODEL)
     end
-    doc,targets,fixed = input_document(source,cell.p)
+    doc,targets,fixed = input_document(source,model,cell)
     fields = input_program(doc,targets,fixed,cell,grid,perm)
     chem = cell_solver(cell,fields,perm,ATOL_CHEM,RTOL_CHEM,MACRO_DT)
     stops = Set(round.(grid.tstops; digits=6))

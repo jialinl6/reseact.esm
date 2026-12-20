@@ -1,6 +1,6 @@
 # Autonomous Rosenbrock23. Based on OrdinaryDiffEqRosenbrock 1.31.1
 # rosenbrock_perform_step.jl and the runner's fused step for identity mass matrix.
-# The 12 evolving species use a 13-entry error norm including air mass (zero error).
+# The error norm includes the unchanged air mass (zero error), as on the grid.
 using SparseArrays: nzrange
 import OrdinaryDiffEqRosenbrock, LinearSolve
 @assert pkgversion(OrdinaryDiffEqRosenbrock) == v"1.31.1"
@@ -13,14 +13,14 @@ const CELL_PIVOT = LinearSolve.GenericLUFactorization().pivot
 # and all mutable scratch. Only immutable indexing data and forcing are shared.
 function reaction_plan(cell,perm)
     pos = species_positions(cell,perm)
-    @assert length(pos)==12 && perm.NS==13
     band = cell.band
     idx = Dict(k=>i for (i,k) in enumerate(keys(cell.p)))
     jp = [idx[k] for k in keys(band.pJ)]
     proto = band.prototype
+    size(proto) == (length(pos),length(pos)) || error("Inconsistent cell Jacobian dimensions")
     columns = [j for j in 1:size(proto,2) for _ in nzrange(proto,j)]
     scatter = [(s,proto.rowval[q],columns[q]) for (s,q) in band.scatter]
-    return (;pos,jp,scatter,umap=band.umap)
+    return (;pos,jp,scatter,umap=band.umap,stride=perm.NS)
 end
 
 function cell_worker(cell,constants)
@@ -98,7 +98,7 @@ OrdinaryDiffEqRosenbrock.@muladd function attempt!(w,plan,t,h,atol,rtol,::Val{ru
         drop = 2*(x[i]-y[i])/(abs(x[i])+atol)
         peak = max(peak,drop*drop*drop)
     end
-    return max(peak,sqrt(total/13))
+    return max(peak,sqrt(total/plan.stride))
 end
 
 # Installed PIController with beta1=1/3, beta2=0. The implicit solver
@@ -136,8 +136,9 @@ function integrate_cell!(w,plan,t,dt,guess,atol,rtol,rule=CELL_RULE)
 end
 
 function cell_solver(cell,src,perm,atol,rtol,dt; nt=Threads.nthreads())
-    workers = [cell_worker(cell,src.constants) for _ in 1:nt]
     plan = reaction_plan(cell,perm)
+    workers = [cell_worker(cell,src.constants) for _ in 1:nt]
+    say("CELL linear solver dense LU, n=$(length(plan.pos)), stored entries=$(length(cell.band.prototype.nzval)), workers=$nt")
     n = perm.NC
     # RuntimeGeneratedFunctions looks up the original bodies through weak
     # references during compilation. Retain those originals alongside copies.
@@ -152,7 +153,7 @@ function cell_batch!(out,u,a,t,dt,worker)
         lo = Threads.atomic_add!(a.cursor,32)
         lo > a.n && break
         for c in lo:min(lo+31,a.n)
-            off = (c-1)*13
+            off = (c-1)*a.plan.stride
             @inbounds for i in eachindex(pos)
                 w.x[i] = u[off+pos[i]]
             end

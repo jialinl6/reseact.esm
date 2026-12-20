@@ -92,6 +92,7 @@ function factor_stencil!(doc,m,gather,q,d)
         end
     end
     @assert length(defs)==(d==3 ? n-1 : n+1) && length(geometries)==n
+    interior === nothing && error("No interior PPM region for $axis")
     # Prove the same divergence expression applies on every region, with
     # explicit zero fluxes at the top and bottom. Preserve operand order.
     for i in 1:n
@@ -116,17 +117,18 @@ function shared_faces(src)
     doc=deepcopy(src)
     m=doc["models"]["Flattened"]
     states=[eq for eq in m["equations"] if eq["lhs"] isa AbstractDict && eq["lhs"]["op"]=="faq"]
-    @assert length(states)==12
+    isempty(states) && error("No lifted PPM tracers")
+    tracers = Set{String}()
     for eq in states
-        lhs=eq["lhs"]["expr"]
-        @assert lhs["op"]=="D" && lhs["wrt"]=="t"
-        q=lhs["args"][1]["args"][1]
-        @assert startswith(q,"SuperFast.")
+        q=tracer_name(eq["lhs"])
+        q in tracers && error("Repeated PPM tracer $q")
+        push!(tracers,q)
+        m["variables"][q]["shape"] == collect(AXES_PPM) || error("Invalid PPM grid for $q")
         # Dq = (-(Dx+Dy+Dz) + q div M)/m + mixing. Only factor Dx,Dy,Dz.
         sum3=eq["rhs"]["expr"]["args"][1]["args"][1]["args"][1]["args"][1]
         @assert sum3["op"]=="+" && length(sum3["args"])==3
         sum3["args"]=Any[factor_stencil!(doc,m,a,q,i) for (i,a) in enumerate(sum3["args"])]
     end
-    say("FACES 36 symbolic arrays, all shared face and boundary checks passed")
+    say("FACES $(length(tracers)*length(AXES_PPM)) symbolic arrays, all shared face and boundary checks passed")
     doc
 end

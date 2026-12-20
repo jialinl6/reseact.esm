@@ -61,6 +61,9 @@
 # 10x-slow run look normal.
 #
 # Env:
+#   RESEACT_CELL_CHEM  off (shared), absolute or combined (independent cells)
+#   RESEACT_SHARE_PPM  1 shares PPM faces and edges, 0 keeps the original expressions
+#                      (default 1 with independent cells, 0 otherwise)
 #   RESEACT_MODEL      .esm to run                    (default: repo-root reseact.esm)
 #   RESEACT_LABEL      tag for the RESULT line        (default "reseact")
 #   RESEACT_LON0/LAT0  native GEOS-FP 4x5 slice origin (default 11/29 = CONUS;
@@ -155,6 +158,10 @@ const CELL_CHEM = get(ENV, "RESEACT_CELL_CHEM", "off")
 CELL_CHEM in ("off", "absolute", "combined") ||
     error("RESEACT_CELL_CHEM must be off, absolute or combined")
 const CELL_ENABLED = CELL_CHEM != "off"
+const SHARE_PPM = let option = get(ENV,"RESEACT_SHARE_PPM",CELL_ENABLED ? "1" : "0")
+    option in ("0","1") || error("RESEACT_SHARE_PPM must be 0 or 1")
+    option == "1"
+end
 const LABEL      = get(ENV, "RESEACT_LABEL", "reseact")
 # One week of GEOS-FP, starting 01:30Z on the epoch day (RESEACT_EPOCH, default
 # 2016-01-01). T0=5400 is not arbitrary:
@@ -692,10 +699,19 @@ function cos_sza(t, lat, lon)
     return clamp(sin(D2R * lat) * sin(dec) + cos(D2R * lat) * cos(dec) * cos(w), -1, 1)
 end
 
-if CELL_ENABLED
-    include(joinpath(REPO,"tools","cell_chemistry","driver.jl"))
-    validate_cell_mode()
+const CELL_DIR = joinpath(REPO,"tools","cell_chemistry")
+include(joinpath(CELL_DIR,"cell_document.jl"))
+if SHARE_PPM
+    include(joinpath(CELL_DIR,"shared_faces.jl"))
+    include(joinpath(CELL_DIR,"shared_edges.jl"))
 end
+if CELL_ENABLED
+    include(joinpath(CELL_DIR,"driver.jl"))
+    validate_cell_mode()
+    const CELL_SOURCE = JSON3.read(read(MODEL,String), Dict{String,Any})
+    say("    cell chemistry lift = $(cell_components(CELL_SOURCE).root)")
+end
+say("    shared PPM faces and edges = $SHARE_PPM")
 const NDAYS = forcing_days_for(T0, T_END)
 say("=== $LABEL : build ($(basename(MODEL))) grid=$(GRID_MP["NLON"])x$(GRID_MP["NLAT"])x$NLEV_EFF " *
     "T0=$(round(Int,T0)) window=$(round(SOLVE_SECS/3600, digits=2)) h macro_dt=$(round(Int,MACRO_DT)) ===")
@@ -736,7 +752,8 @@ end
 get!(ENV, "ESS_CODEGEN_FN_NODE_CAP", "10000")
 tb = time()
 # The input materializer replaces the whole-grid chemical RHS in cell mode.
-run_docs = CELL_ENABLED ? [shared_edges!(shared_faces(docs[1]))] : docs
+transport_doc = SHARE_PPM ? shared_edges!(shared_faces(docs[1])) : docs[1]
+run_docs = CELL_ENABLED ? [transport_doc] : [transport_doc, docs[2]]
 run = build_split_run(run_docs, (T0, T_END);
     providers = ff.providers, const_arrays = ff.const_arrays,
     parameters = ff.parameters, slice = SLICE)
@@ -794,7 +811,7 @@ if !CELL_ENABLED
                                  JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
                                                     "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
 else
-    say("    independent SuperFast cells ($CELL_CHEM), symbolic Jacobian, 75 s maximum, shared PPM faces and edges")
+    say("    independent cells ($CELL_CHEM), symbolic Jacobian, $CELL_H_MAX s maximum")
 end
 say("    state reorder around the model functions: " * (REORDER == "threaded" ?
     "a cell's values per task on MapPolyester (RESEACT_REORDER=threaded)" : "one thread (RESEACT_REORDER=serial)"))
@@ -853,9 +870,9 @@ if !isempty(START_ZARR)
     start_state!(run.u0, run.var_map, START_ZARR, T0; say = say)
     u = run.u0[P.sm_of_cm]
 end
-o3rng = P.base_pos["SuperFast.O3"]:P.NS:P.N
-ohrng = P.base_pos["SuperFast.OH"]:P.NS:P.N
-no2rng = P.base_pos["SuperFast.NO2"]:P.NS:P.N
+o3rng = diagnostic_range(P,"O3")
+ohrng = diagnostic_range(P,"OH")
+no2rng = diagnostic_range(P,"NO2")
 
 if CHEM_LOOP == "threaded"   # chem tgrad is zero (autonomous over a step)
     tgz(g, u, p, t) = ((_TL_ON[] && g isa Vector{Float64}) ? _tl_zero!(g) : fill!(g, 0); nothing)
@@ -1159,7 +1176,7 @@ report(t, u, wall) = begin
 end
 
 # --------------------------------------------------------------------------- #
-const CELL_SPLIT = CELL_ENABLED ? build_cell_split(run,docs[2],P,u,f_trans_run!) : nothing
+const CELL_SPLIT = CELL_ENABLED ? build_cell_split(run,docs[2],P,u,f_trans_run!,CELL_SOURCE) : nothing
 # The macro-step loop.
 # --------------------------------------------------------------------------- #
 say("  t_hours  cos_sza     O3_min     O3_mean     O3_max      OH_max     NO2_mean  | rms_int  rms_wall  worst_int @cell_int    wall_s")

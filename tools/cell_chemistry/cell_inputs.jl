@@ -1,23 +1,8 @@
-# Reuse exactly the components and couplings selected by the base document.
-function cell_model(docfile)
-    model = JSON3.read(read(MODEL,String), Dict{String,Any})
-    source_path(ref) = normpath(joinpath(dirname(MODEL),ref))
-    comp = [c for c in model["coupling"] if c["type"] == "operator_compose" &&
-            any(s -> s in ("SuperFastDepositionSink", "SuperFastEmissionSource"), c["systems"])]
-    length(comp) == 2 || error("expected the two operator_compose couplings of the sink and the source, found $(length(comp))")
-    rel(p) = relpath(p, dirname(docfile))
-    doc = Dict{String, Any}(
-        "esm" => model["esm"],
-        "metadata" => Dict("name" => "ReSEACTCellChem",
-            "description" => "One cell of ReSEACT's chemistry: SuperFast + deposition sink + emission source, composed as in reseact.esm; the cell's inputs are parameters."),
-        "reaction_systems" => Dict("SuperFast" => Dict("ref" => rel(source_path(model["reaction_systems"]["SuperFast"]["ref"])))),
-        "models" => Dict(
-            "SuperFastDepositionSink" => Dict("ref" => rel(source_path(model["models"]["SuperFastDepositionSink"]["ref"]))),
-            "SuperFastEmissionSource" => model["models"]["SuperFastEmissionSource"]),
-        "coupling" => comp)
+# Build exactly the local operators selected by the coupled model.
+function cell_model(docfile, model, modelpath)
+    doc = cell_document(model, modelpath, docfile)
     write(docfile, JSON3.write(doc))
 
-    # ---- the build (as prepare_split_docs + build_split_run, without the split) -----------------------------------------
     tb = time()
     file = EA.load_path(docfile)
     flat = EA.flatten(file)
@@ -31,51 +16,71 @@ function cell_model(docfile)
     say("CELL build $(round(tbuild,digits=2)) s, $(length(vm)) species, $(length(p)) parameters")
     return (;f!,u0,p,vm,band)
 end
-# Take the exact producer specified by each coupling. Require an explicit decision
-# for all parameters without a variable_map. These are scalar parameters in this run.
+
+# Parameters without an incoming field must resolve to scalars on the grid.
 function input_map(model, p)
     edges = Dict{String,String}()
     for c in model["coupling"]
         c["type"] == "variable_map" || continue
         dest = c["to"]
         haskey(p,Symbol(dest)) || continue
-        c["transform"] == "param_to_var" || error("unhandled transform for $dest")
-        haskey(edges,dest) && error("multiple producers for $dest")
+        get(c,"transform",nothing) == "param_to_var" || error("Unhandled transform for $dest")
+        haskey(edges,dest) && error("Multiple producers for $dest")
         edges[dest] = c["from"]
     end
-    fields = [String(k) for k in keys(p) if haskey(edges,String(k))]
-    fixed = setdiff(String.(collect(keys(p))),fields)
-    @assert Set(fixed) == Set(["SuperFast.CH4","SuperFast.O2","SuperFastDepositionSink.f_O3"]) fixed
-    @assert length(fields) == 20
-    return fields, [edges[x] for x in fields], fixed
+    names = String.(collect(keys(p)))
+    fields = filter(k -> haskey(edges,k), names)
+    return fields, [edges[x] for x in fields], setdiff(names,fields)
+end
+
+function cell_parameters(p, grid_p, targets, fixed)
+    names = String.(collect(keys(p)))
+    slots = Dict(k => i for (i,k) in enumerate(names))
+    constants = zeros(length(names))
+    for k in fixed
+        key = Symbol(k)
+        haskey(grid_p,key) || error("No input field or grid scalar for $k")
+        value = getproperty(grid_p,key)
+        value isa Real && isfinite(value) || error("Expected a finite grid scalar for $k")
+        constants[slots[k]] = value
+        say("SCALAR $k = $value")
+    end
+    return [slots[k] for k in targets], constants
 end
 
 # Replace the chemistry ODEs in a separate evaluation document. The outputs
 # are derivatives only for code generation. This system is never integrated.
 # Leave state declarations in place for unrelated observeds that reference them.
-function input_document(source,p)
-    targets, sources, fixed = input_map(JSON3.read(read(MODEL,String),Dict{String,Any}),p)
+function input_document(source,model,cell)
+    targets, sources, fixed = input_map(model,cell.p)
     doc = deepcopy(source)
     m = doc["models"]["Flattened"]
     v = m["variables"]; eqs = m["equations"]
-    nd = 0
+    pending = Set(String.(keys(cell.vm)))
+    mass = false
     for eq in eqs
         l = eq["lhs"]
         l isa AbstractDict || continue
-        if l["op"] == "faq" && l["expr"]["op"] == "D"
+        if l["op"] == "faq"
+            q = tracer_name(l)
+            q in pending || error("Unexpected or repeated grid chemistry derivative for $q")
+            delete!(pending,q)
             eq["rhs"] = Dict{String,Any}("op"=>"faq","ranges"=>l["ranges"],
                 "output_idx"=>l["output_idx"],"args"=>Any[],"expr"=>0.0)
-            nd += 1
         elseif l["op"] == "D"
-            @assert l["args"] == ["Transport3D.m"] && eq["rhs"] == 0
+            !mass && l["args"] == ["Transport3D.m"] && eq["rhs"] == 0 ||
+                error("Expected only the zero air-mass derivative outside the lifted states")
+            mass = true
         else
             @assert l["op"] == "ic"
         end
     end
-    @assert nd == 12
+    mass || error("Missing air-mass derivative in chemistry split")
+    isempty(pending) || error("Missing grid derivatives for $pending")
     for (i,field) in enumerate(sources)
-        @assert v[field]["shape"] == ["lon","lat","lev"]
-        @assert count(e->e["lhs"]==field,eqs) == 1
+        haskey(v,field) && get(v[field],"shape",nothing) == ["lon","lat","lev"] ||
+            error("Expected a lon × lat × lev field for $field")
+        count(e->e["lhs"]==field,eqs) == 1 || error("Expected one equation for $field")
         name = "CellInputs.F$i"
         @assert !haskey(v,name)
         v[name] = Dict{String,Any}("type"=>"unknown", "default"=>0.0,
@@ -92,8 +97,11 @@ end
 
 function species_positions(cell,perm)
     names = sort(collect(keys(cell.vm));by=k->cell.vm[k])
+    !isempty(names) && length(names) == length(cell.u0) &&
+        [cell.vm[k] for k in names] == 1:length(names) || error("Invalid one-cell state layout")
     pos = [perm.base_pos[String(k)] for k in names]
-    @assert sort([pos;perm.base_pos["Transport3D.m"]]) == collect(1:perm.NS)
+    sort([pos;perm.base_pos["Transport3D.m"]]) == 1:perm.NS ||
+        error("Transport must carry the cell states plus air mass exactly once")
     return pos
 end
 
@@ -120,16 +128,9 @@ function input_program(doc,targets,fixed,cell,grid,perm)
         end
         push!(offsets,offset)
     end
-    @assert sort(order) == collect(1:perm.NC)
+    isempty(targets) || sort(order) == 1:perm.NC || error("Invalid grid input ordering")
     @assert length(unique(offsets)) == length(targets)
-    names = String.(collect(keys(cell.p)))
-    slots = [only(findall(==(k),names)) for k in targets]
-    constants = Float64[values(cell.p)...]
-    for k in fixed
-        i = only(findall(==(k),names))
-        constants[i] = getfield(grid.p,Symbol(k))
-        say("SCALAR $k = $(constants[i])")
-    end
+    slots, constants = cell_parameters(cell.p,grid.p,targets,fixed)
     # No reaction state may be needed to compute the inputs.
     fill!(u, NaN)
     buffer = Matrix{Float64}(undef,length(targets),perm.NC)

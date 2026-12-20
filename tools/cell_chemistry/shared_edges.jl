@@ -80,11 +80,16 @@ end
 function shared_edges!(doc)
     m=doc["models"]["Flattened"]
     fluxes=filter(x->x["lhs"] isa String && startswith(x["lhs"],"Transport3D.ppmface_"),m["equations"])
-    @assert length(fluxes)==36
+    tracers = [tracer_name(eq["lhs"]) for eq in m["equations"]
+               if eq["lhs"] isa AbstractDict && eq["lhs"]["op"]=="faq"]
+    expected = Set("Transport3D.ppmface_"*axis*"_"*last(split(q,"."))
+                   for q in tracers for axis in AXES_PPM)
+    length(fluxes) == length(expected) && Set(eq["lhs"] for eq in fluxes) == expected ||
+        error("Expected one PPM face field per tracer and axis")
     for eq in fluxes
         d=only(i for i in 1:3 if endswith(m["variables"][eq["lhs"]]["shape"][i],"_nodes"))
         factor_edges!(m,eq,d,Int(doc["index_sets"][AXES_PPM[d]]["size"]))
     end
-    say("EDGES 36 symbolic arrays, all interpolation and boundary checks passed")
+    say("EDGES $(length(fluxes)) symbolic arrays, all interpolation and boundary checks passed")
     doc
 end

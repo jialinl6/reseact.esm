@@ -131,10 +131,10 @@ sbatch tools/diag/adjoint_conus_5d.sbatch          # 5-day CONUS gradient (the d
 sbatch --export=ALL,RESEACT_ADJ_NMACRO=576 tools/diag/adjoint_conus_5d.sbatch   # 48 h
 ```
 
-### Base SuperFast forward runs on the North America grid
+### Independent chemistry in the CPU forward runner
 
-Use the native CPU runner with `RESEACT_CELL_CHEM=absolute` for the bundled
-SuperFast model on the 94 × 51 × 30 North America grid. Set the usual
+The example uses the bundled SuperFast model on the 94 × 51 × 30 North
+America grid. Set the usual
 meteorology, date, emissions and seed options for the window. For a
 20-thread allocation, the solver options for this configuration are
 
@@ -155,8 +155,45 @@ sum over cells. A failed transport interval or stalled cell stops the run.
 
 Unset the option or use `off` to keep the shared solver with its own
 settings. Selecting `off` alone does not configure the B benchmark.
-Use shared mode for other grids or model documents. The Reactant and
-adjoint drivers have separate numerical implementations and reject a
+Set `RESEACT_SHARE_PPM=1` to share face fluxes and interpolated edges,
+or `0` for the original expressions. The default is `1` with independent
+cells and `0` with shared chemistry. For controlled comparisons set the
+transport algorithm, tolerances, forcing time and state reordering explicitly
+since their defaults can also differ between chemistry modes.
+
+#### Using a different mechanism
+
+Set `RESEACT_MODEL` to the coupled document. The runner finds the one
+pointwise `operator_compose` with `Transport3D`. It copies the connected
+scalar models and reaction systems to a one-cell document, retaining the
+original compositions, translations and relative references. A component
+can be declared in either `models` or `reaction_systems`.
+
+- Each cell state must correspond to one transported tracer in the grid
+  chemistry split. The only extra state is `Transport3D.m`, with zero
+  chemistry tendency. The cell RMS includes its zero error. The runner's
+  existing diagnostics require unique O3, OH and NO2 state names.
+- Use `variable_map` with `param_to_var` for external inputs. Each field
+  needs one producer on (lon, lat, lev) independent of the evolving states.
+  Other parameters must be finite scalars in the compiled grid model.
+  Model-specific forcing providers, rates and seed mappings are still
+  the responsibility of the coupled configuration.
+- The shared PPM optimization checks the standard three-axis transport
+  templates and their boundary stencils. It preserves the original flux
+  expressions. Disable it for a different stencil.
+- The cell solver uses dense LU on each worker. Check the cost and memory
+  before using a large mechanism. A sparse backend is still pending.
+  Validate each new model and grid against a reference before using its
+  results. The numerical checks to date cover the example configuration.
+
+Run the small layout and integration tests from the repository root
+with the same sibling EarthSciMLBase checkout used by the runner.
+
+```bash
+julia --project=run-model-jl -t 4 tools/cell_chemistry/runtests.jl
+```
+
+The Reactant and adjoint drivers have separate numerical implementations and reject a
 request for the native cell solver. Their gradients do not describe this
 forward trajectory. Local checks of chemistry derivatives hold the
 accepted step sequence fixed. Differentiating a full trajectory also

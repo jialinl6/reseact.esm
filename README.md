@@ -183,8 +183,11 @@ can be declared in either `models` or `reaction_systems`.
   expressions. Disable it for a different stencil.
 - The cell solver uses dense LU on each worker. Check the cost and memory
   before using a large mechanism. A sparse backend is still pending.
-  Validate each new model and grid against a reference before using its
-  results. The numerical checks to date cover the example configuration.
+  At startup the runner warns once if the document, grid (including its
+  origin), or chemistry tolerances differ from the example configuration.
+  The warning allows exploratory runs to proceed. Check a new combination
+  against a tighter reference before relying on the 75 s cap and decay
+  limit. Incompatible algorithms and invalid tolerances remain errors.
 
 Forcing providers are selected separately from the solver. List the
 fields the coupled document actually reads, using the variable names

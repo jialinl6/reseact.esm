@@ -2,6 +2,28 @@
 include("cell_inputs.jl")
 include("ros23.jl")
 
+# Numerical coverage is narrower than the layouts supported by the solver.
+# Keep this check separate from the structural and algorithm requirements.
+function warn_cell_coverage(; model, bundled, res, origin, dims, rtol, atol)
+    outside = String[]
+    realpath(model) == realpath(bundled) || push!(outside, "model=$model")
+    if res != "0.5x0.625_NA" || origin != (8,29) || dims != (94,51,30)
+        push!(outside, "grid=$res origin=$origin dimensions=$dims")
+    end
+    if rtol != 1e-2 || atol != 1e-6
+        push!(outside, "chemistry rtol=$rtol atol=$atol")
+    end
+    if !isempty(outside)
+        details = join(outside, ", ")
+        @warn string("Independent chemistry outside the validated configuration ($details). ",
+                     "The $(CELL_H_MAX) s cap and decay limit were checked over multiple days ",
+                     "with the bundled reseact.esm on the standard 94 × 51 × 30 North America ",
+                     "grid at rtol=1e-2 and atol=1e-6 ppb. Continuing this run. ",
+                     "Check against a tighter reference before using the results.")
+    end
+    return nothing
+end
+
 function validate_cell_mode()
     POLYESTER_OK || error("Independent chemistry requires Polyester")
     MACRO_DT == 300. && SOLVE_SECS > 0 && iszero(rem(SOLVE_SECS, MACRO_DT)) ||
@@ -20,6 +42,9 @@ function validate_cell_mode()
     end
     parse(Float64,get(ENV,"RESEACT_CHEM_JAC_GTOL","0.03")) == 0.03 ||
         error("CHEM_JAC_GTOL only applies to the shared solver")
+    warn_cell_coverage(;model=MODEL, bundled=joinpath(REPO,"reseact.esm"), res=RES,
+        origin=(SLICE.lon0,SLICE.lat0), dims=(GRID_MP["NLON"],GRID_MP["NLAT"],NLEV_EFF),
+        rtol=RTOL_CHEM, atol=ATOL_CHEM)
 end
 
 function build_cell_split(grid,source,perm,state,transport,model)

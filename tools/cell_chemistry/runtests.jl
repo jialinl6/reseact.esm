@@ -7,8 +7,25 @@ using .BlockDiag
 const CELL_CHEM = "absolute"
 say(s) = nothing
 include("cell_document.jl")
-include("cell_inputs.jl")
-include("ros23.jl")
+include("driver.jl")
+
+@testset "Independent chemistry validation warning" begin
+    baseline = (;model=(@__FILE__), bundled=(@__FILE__), res="0.5x0.625_NA",
+                origin=(8,29), dims=(94,51,30), rtol=1e-2, atol=1e-6)
+    @test_logs warn_cell_coverage(;baseline...)
+    for (change, pattern) in (
+            ((;model=joinpath(@__DIR__, "driver.jl")), r"model=.*driver\.jl"),
+            ((;res="4x5"), r"grid=4x5"),
+            ((;origin=(9,29)), r"origin="),
+            ((;dims=(94,51,29)), r"dimensions="),
+            ((;rtol=1e-4), r"rtol=0.0001"),
+            ((;atol=1e-9), r"atol=1.0e-9"))
+        config = merge(baseline,change)
+        @test_logs (:warn,pattern) warn_cell_coverage(;config...)
+    end
+    config = merge(baseline,(;res="4x5",rtol=1e-4))
+    @test_logs (:warn,r"grid=4x5.*rtol=0.0001.*75.0 s cap") warn_cell_coverage(;config...)
+end
 
 @testset "Pointwise chemistry selection" begin
     lift = Dict{String,Any}("type"=>"operator_compose","systems"=>["Gas","Transport3D"],

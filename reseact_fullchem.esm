@@ -155604,6 +155604,50 @@
           "type": "unknown",
           "units": "1/s",
           "description": "ACET first-order dry deposition rate by GEOS-Chem's special rule (drydep_mod.F90): 0.1 cm/s where land is the majority surface (water fraction below 0.5), zero elsewhere; k = v g rho_A / del_P in level 1."
+        },
+        "kW_ALD2": {
+          "type": "parameter",
+          "units": "1/s",
+          "default": 0.0,
+          "description": "ALD2 first-order dry deposition rate of the Wesely component (from DryDepositionGas.k_ALD2)."
+        },
+        "k_ALD2": {
+          "type": "unknown",
+          "units": "1/s",
+          "description": "ALD2 first-order dry deposition rate by GEOS-Chem's special rule (drydep_mod.F90): the Wesely rate where land is the majority surface (water fraction below 0.5), zero elsewhere."
+        },
+        "kW_ETNO3": {
+          "type": "parameter",
+          "units": "1/s",
+          "default": 0.0,
+          "description": "ETNO3 first-order dry deposition rate of the Wesely component (from DryDepositionGas.k_ETNO3)."
+        },
+        "k_ETNO3": {
+          "type": "unknown",
+          "units": "1/s",
+          "description": "ETNO3 first-order dry deposition rate by GEOS-Chem's special rule (drydep_mod.F90): the Wesely rate where land is the majority surface (water fraction below 0.5), zero elsewhere."
+        },
+        "kW_MENO3": {
+          "type": "parameter",
+          "units": "1/s",
+          "default": 0.0,
+          "description": "MENO3 first-order dry deposition rate of the Wesely component (from DryDepositionGas.k_MENO3)."
+        },
+        "k_MENO3": {
+          "type": "unknown",
+          "units": "1/s",
+          "description": "MENO3 first-order dry deposition rate by GEOS-Chem's special rule (drydep_mod.F90): the Wesely rate where land is the majority surface (water fraction below 0.5), zero elsewhere."
+        },
+        "kW_MOH": {
+          "type": "parameter",
+          "units": "1/s",
+          "default": 0.0,
+          "description": "MOH first-order dry deposition rate of the Wesely component (from DryDepositionGas.k_MOH)."
+        },
+        "k_MOH": {
+          "type": "unknown",
+          "units": "1/s",
+          "description": "MOH first-order dry deposition rate by GEOS-Chem's special rule (drydep_mod.F90): the Wesely rate where land is the majority surface (water fraction below 0.5), zero elsewhere."
         }
       },
       "equations": [
@@ -155649,6 +155693,98 @@
                 ]
               },
               "del_P"
+            ]
+          }
+        },
+        {
+          "lhs": "k_ALD2",
+          "rhs": {
+            "op": "*",
+            "args": [
+              {
+                "op": "ifelse",
+                "args": [
+                  {
+                    "op": "<",
+                    "args": [
+                      "f_water",
+                      0.5
+                    ]
+                  },
+                  1.0,
+                  0.0
+                ]
+              },
+              "kW_ALD2"
+            ]
+          }
+        },
+        {
+          "lhs": "k_ETNO3",
+          "rhs": {
+            "op": "*",
+            "args": [
+              {
+                "op": "ifelse",
+                "args": [
+                  {
+                    "op": "<",
+                    "args": [
+                      "f_water",
+                      0.5
+                    ]
+                  },
+                  1.0,
+                  0.0
+                ]
+              },
+              "kW_ETNO3"
+            ]
+          }
+        },
+        {
+          "lhs": "k_MENO3",
+          "rhs": {
+            "op": "*",
+            "args": [
+              {
+                "op": "ifelse",
+                "args": [
+                  {
+                    "op": "<",
+                    "args": [
+                      "f_water",
+                      0.5
+                    ]
+                  },
+                  1.0,
+                  0.0
+                ]
+              },
+              "kW_MENO3"
+            ]
+          }
+        },
+        {
+          "lhs": "k_MOH",
+          "rhs": {
+            "op": "*",
+            "args": [
+              {
+                "op": "ifelse",
+                "args": [
+                  {
+                    "op": "<",
+                    "args": [
+                      "f_water",
+                      0.5
+                    ]
+                  },
+                  1.0,
+                  0.0
+                ]
+              },
+              "kW_MOH"
             ]
           }
         }
@@ -156705,9 +156841,16 @@
     {
       "type": "variable_map",
       "from": "DryDepositionGas.k_ALD2",
+      "to": "FullchemDryDepRules.kW_ALD2",
+      "transform": "param_to_var",
+      "description": "Wesely rate into GEOS-Chem's land-only rule."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemDryDepRules.k_ALD2",
       "to": "GEOSChemFullchemDepositionSink.k_ALD2",
       "transform": "param_to_var",
-      "description": "Dry-deposition rate (Wesely component)."
+      "description": "Dry-deposition rate by GEOS-Chem's special rule (the Wesely rate over land, zero elsewhere)."
     },
     {
       "type": "variable_map",
@@ -156859,9 +157002,16 @@
     {
       "type": "variable_map",
       "from": "DryDepositionGas.k_ETNO3",
+      "to": "FullchemDryDepRules.kW_ETNO3",
+      "transform": "param_to_var",
+      "description": "Wesely rate into GEOS-Chem's land-only rule."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemDryDepRules.k_ETNO3",
       "to": "GEOSChemFullchemDepositionSink.k_ETNO3",
       "transform": "param_to_var",
-      "description": "Dry-deposition rate (Wesely component)."
+      "description": "Dry-deposition rate by GEOS-Chem's special rule (the Wesely rate over land, zero elsewhere)."
     },
     {
       "type": "variable_map",
@@ -157293,9 +157443,16 @@
     {
       "type": "variable_map",
       "from": "DryDepositionGas.k_MENO3",
+      "to": "FullchemDryDepRules.kW_MENO3",
+      "transform": "param_to_var",
+      "description": "Wesely rate into GEOS-Chem's land-only rule."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemDryDepRules.k_MENO3",
       "to": "GEOSChemFullchemDepositionSink.k_MENO3",
       "transform": "param_to_var",
-      "description": "Dry-deposition rate (Wesely component)."
+      "description": "Dry-deposition rate by GEOS-Chem's special rule (the Wesely rate over land, zero elsewhere)."
     },
     {
       "type": "variable_map",
@@ -157307,9 +157464,16 @@
     {
       "type": "variable_map",
       "from": "DryDepositionGas.k_MOH",
+      "to": "FullchemDryDepRules.kW_MOH",
+      "transform": "param_to_var",
+      "description": "Wesely rate into GEOS-Chem's land-only rule."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemDryDepRules.k_MOH",
       "to": "GEOSChemFullchemDepositionSink.k_MOH",
       "transform": "param_to_var",
-      "description": "Dry-deposition rate (Wesely component)."
+      "description": "Dry-deposition rate by GEOS-Chem's special rule (the Wesely rate over land, zero elsewhere)."
     },
     {
       "type": "variable_map",

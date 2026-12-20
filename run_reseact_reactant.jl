@@ -104,6 +104,10 @@
 #   tools/rx_rhs.jl                                  the compiled-RHS seam
 #   tools/reactant_handoff/rx_traced_integrator.jl   the traced ROS23/SSPRK43 stepper
 # ===========================================================================
+# This driver builds its own time integration and cannot replay native per-cell steps.
+get(ENV, "RESEACT_CELL_CHEM", "off") == "off" ||
+    error("The Reactant runner does not support RESEACT_CELL_CHEM. Independent cells are native forward only. " *
+          "Unset the option to run this driver's own solver, which produces a different trajectory.")
 import Pkg
 const REPO = @__DIR__
 Pkg.activate(get(ENV, "RESEACT_RXENV", joinpath(REPO, "run-model-jl")); io = devnull)

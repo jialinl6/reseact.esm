@@ -131,6 +131,38 @@ sbatch tools/diag/adjoint_conus_5d.sbatch          # 5-day CONUS gradient (the d
 sbatch --export=ALL,RESEACT_ADJ_NMACRO=576 tools/diag/adjoint_conus_5d.sbatch   # 48 h
 ```
 
+### Base SuperFast forward runs on the North America grid
+
+Use the native CPU runner with `RESEACT_CELL_CHEM=absolute` for the bundled
+SuperFast model on the 94 × 51 × 30 North America grid. Set the usual
+meteorology, date, emissions and seed options for the window. For a
+20-thread allocation, the solver options for this configuration are
+
+```bash
+RESEACT_RES=0.5x0.625_NA RESEACT_NLEV=30 RESEACT_CELL_CHEM=absolute \
+    julia --project=run-model-jl -t 20 run_reseact.jl
+```
+
+The option selects transport-first Lie–Trotter splitting every 300 s,
+SSPRK22, midpoint forcing, and independent Rosenbrock23 steps of at most
+75 s per cell. It uses the symbolic chemistry Jacobian and shares symbolic
+PPM faces and edges. Each trial must pass the cell RMS check (relative
+tolerance 1e-2, absolute tolerance 1e-6 ppb) and each species may drop by
+at most half its starting magnitude plus half the absolute tolerance.
+`combined` uses the maximum endpoint-scaled component error in place of
+the RMS and keeps the same decay limit. Reported chemistry step counts
+sum over cells. A failed transport interval or stalled cell stops the run.
+
+Unset the option or use `off` to keep the shared solver with its own
+settings. Selecting `off` alone does not configure the B benchmark.
+Use shared mode for other grids or model documents. The Reactant and
+adjoint drivers have separate numerical implementations and reject a
+request for the native cell solver. Their gradients do not describe this
+forward trajectory. Local checks of chemistry derivatives hold the
+accepted step sequence fixed. Differentiating a full trajectory also
+requires matching SSPRK22 transport, field extraction, forcing refresh,
+the nonnegative clamp and replay of each cell's accepted steps.
+
 ### Resolution
 
 `RESEACT_RES` selects the GEOS-FP grid; the row carries the URL, the cell

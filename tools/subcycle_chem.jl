@@ -110,7 +110,9 @@ const SUB_MAXPROMO = parse(Int,   get(ENV, "RESEACT_SUBCYCLE_MAXPROMO", "3"))
 # half's vertical stencil regions invert at load) and at LON0 = LAT0 = 1 so the
 # native forcing reads land at `[r, gk, 1+gj, 1+gi]`; the index-set sizes are
 # rewritten to the C x 1 x 1 lane grid afterwards. See capacity_chem.jl.
-const SUB_CAPMP = Dict("NLON" => 70, "NLAT" => 45, "NLEV" => 6, "LON0" => 1, "LAT0" => 1)
+# RESEACT_CAP_NLEV (default 6) = the level count the capacity document is LOADED at; a document
+# with the column photolysis component is generated for one level count and is loaded at that one.
+const SUB_CAPMP = Dict("NLON" => 70, "NLAT" => 45, "NLEV" => parse(Int, get(ENV, "RESEACT_CAP_NLEV", "6")), "LON0" => 1, "LAT0" => 1)
 
 # --------------------------------------------------------------------------- #
 # The runner's own layout, read back off `var_map`.
@@ -264,6 +266,8 @@ end
 function build_rung(docCAP0, C::Int, spnames::Vector{String}, geom,
                     cells::Vector{NTuple{3,Int}}; say = say)
     cd, meta = CapacityChem.capacity_doc(docCAP0, C; say = say)
+    isempty(meta.flux_arrays) || error("RESEACT_SUBCYCLE / RESEACT_BUCKET do not refresh the layer fluxes of the " *
+        "column photolysis component; run a model with FJColumn without them (plain or RESEACT_ADJ_SHARDS)")
     pa  = CapacityChem.lane_buffers(meta, merged_param, C)
     ca  = Dict{String,Any}(k => v for (k, v) in merged_const if k in meta.variables)
     ovc = Dict{String,Float64}(k => v for (k, v) in ov if k in meta.variables)

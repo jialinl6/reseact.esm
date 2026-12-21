@@ -182,6 +182,63 @@ RESEACT_ADJ_CLAMP=0 RESEACT_ADJ_UJITTER=1e-1 RESEACT_ADJ_STAGES=fwd,adj,ref,fdta
 julia --project=run-model-jl run_reseact_adjoint.jl
 ```
 
+### Photolysis: table or column Fast-JX
+
+Two versions sit side by side; the model file chooses between them.
+
+| | Table Fast-JX (default) | Column Fast-JX |
+|---|---|---|
+| Model file | `reseact.esm` | `reseact_fjreal_c3L30.esm` (30 levels) |
+| What it computes | the 18 band fluxes are looked up in a table by pressure and sun angle (clear sky, one climatological column) | the radiative transfer of every column at every macro step, with Cloud-J 8.0.2's physics: the column's own pressure, temperature, humidity and clouds, the weather data's total ozone, 18 bands |
+| Inputs beside the usual ones | none | five more GEOS-FP fields (`QL`, `QI`, `TAUCLW`, `TAUCLI`, `TO3`); the UV albedo and the ozone profile shape of the model date's month (twelve small files in EarthSciModels, `components/earthsci_data/fjclim/`) |
+
+The cross sections and the 13 photolysis rates are the same in both. A run of `reseact.esm` is not
+changed by anything the column version added.
+
+The column version with the forward driver:
+
+```bash
+RESEACT_MODEL=$PWD/reseact_fjreal_c3L30.esm RESEACT_FJ_COLUMN=1 RESEACT_PRUNE_UNREAD=FJColumn. \
+ESS_RECURRENCE_GROUP_TEMPORARIES=1 ESS_RECURRENCE_GROUP_FUSE=1 RESEACT_NLEV=30 \
+julia --project=$RESEACT_RXENV run_reseact.jl
+```
+
+- It needs EarthSciModels on branch `column-fastjx` (the component
+  `components/gaschem/fastjx/fjreal_c3L30.esm`; its generator and notes are in
+  `components/gaschem/fastjx/column/`) and EarthSciAST from the fork branch
+  `perf/recurrence-group-sweep`. The two `ESS_RECURRENCE_GROUP_*` switches are that branch's; without
+  them the column solve is not compiled as a loop and the build does not finish in useful time.
+- The photolysis month follows the model date (`RESEACT_EPOCH`). No setting chooses it, and a missing
+  monthly file stops the run.
+- The model file is generated for one level count (30). For another one, generate it again
+  (the generator's README).
+- Cost against the table version, one model day, 20 threads at 0.5° × 0.625° and 8 at 4° × 5°
+  (December 2026, shared nodes, so rough): 774 s against 757 s at 4° × 5° (CONUS box), 3,859 s against
+  3,798 s at 0.5° × 0.625° (North America box, 94 × 51 × 30), where the photolysis takes 1.1 s of a
+  5-minute step of about 9 s. The chemistry part builds in 206 s against 73 s there, and the run
+  peaks at 81 GB against 28 GB: ask for 120 GB.
+
+The column version with the gradient driver takes the same settings and two more:
+
+```bash
+RESEACT_MODEL=$PWD/reseact_fjreal_c3L30.esm RESEACT_FJ_COLUMN=1 RESEACT_PRUNE_UNREAD=FJColumn. \
+ESS_RECURRENCE_GROUP_TEMPORARIES=1 ESS_RECURRENCE_GROUP_FUSE=1 RESEACT_NLEV=30 \
+ESS_OOP_BUFFER_DROP='(^|__)FJColumn\.(?!Fc_)' RESEACT_CAP_NLEV=30 \
+julia --project=$RESEACT_RXENV run_reseact_adjoint.jl
+```
+
+- `ESS_OOP_BUFFER_DROP` (a switch of the same EarthSciAST branch) keeps the component's internal arrays
+  out of the compiled step and reverse programs, which read only its 18 layer fluxes.
+  `RESEACT_CAP_NLEV=30` is for chemistry workers (`RESEACT_ADJ_SHARDS`): their document is loaded at
+  the level count the model file was generated for.
+- The photolysis reads no model state, so the differentiated programs take its fluxes as given and
+  the gradient with respect to the state and to every parameter outside the photolysis is complete.
+  No derivative is formed with respect to the component's own scalars (the log names them).
+- The photolysis is evaluated at each macro step's forcing time (`RESEACT_FORCING_TIME=midstep`, the
+  default) in the forward pass, the replay and the backward sweep; with workers the driver sends
+  them the fluxes with the other lane inputs.
+- `RESEACT_SUBCYCLE` and `RESEACT_BUCKET` refuse a model with the component.
+
 ### The compiled right-hand side
 
 Every compiled program in this repository — the two operator-split halves, the

@@ -173,7 +173,8 @@ function prepare_doc!(cfg::Dict)
     wsay(st, @sprintf("capacity document ready at C=%d (%.1f s)", st.C, time() - tl))
     memlog(st, "capacity document")
     return st, (variables = collect(st.meta.variables), lane_arrays = st.meta.lane_arrays,
-                emis_arrays = st.meta.emis_arrays, lonc = st.meta.lonc)
+                emis_arrays = st.meta.emis_arrays, lonc = st.meta.lonc,
+                flux_arrays = st.meta.flux_arrays)
 end
 
 """

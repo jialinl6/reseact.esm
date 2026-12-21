@@ -344,6 +344,22 @@ function capacity_doc(doc::AbstractDict, C::Int; say = println, param_coords::Bo
             "description" => "capacity-build lane input (capacity_chem.jl)")
         nsurg += 1
     end
+    # --- 5b. the column photolysis component's 18 layer fluxes (FJColumn.Fc_<band>, [lon, lat, lev]) become lane
+    #         buffers; the whole column solver then prunes away. Only when the document has the component. The
+    #         reference build re-evaluates the fields at every step-clock write and the driver sends them with the
+    #         other lanes (`gather_fields!`). They depend on no state, so nothing is cut from the gradient with
+    #         respect to the state or to a parameter outside the photolysis.
+    flux_arrays = sort!(String[nm for nm in keys(V) if occursin(r"^FJColumn\.Fc_\d+$", nm)])
+    isempty(flux_arrays) || length(flux_arrays) == 18 ||
+        error("capacity_doc: expected the 18 fields FJColumn.Fc_<band>, found $(length(flux_arrays)): $(flux_arrays)")
+    for nm in flux_arrays
+        _need(nm)
+        push!(drop, nm)
+        V[nm] = Dict{String,Any}("shape" => Any["lon", "lat", "lev"], "type" => "parameter", "units" => "1",
+            "description" => "capacity-build lane input, refreshed with the photolysis step clock (capacity_chem.jl)")
+        nsurg += 1
+    end
+    isempty(flux_arrays) || say("  capacity doc: the 18 layer fluxes of the column photolysis are lane inputs")
     E = Any[eq for eq in E if !(lhs_name(eq) in drop)]
     M["equations"] = E
 
@@ -378,7 +394,7 @@ function capacity_doc(doc::AbstractDict, C::Int; say = println, param_coords::Bo
                  nsurg, length(M["equations"]), nbefore, length(V), C))
     return d, (; C, closure = need,
                lane_arrays = collect(param_coords ? LANE_VARS_PC : LANE_VARS),
-               emis_arrays = collect(FOLDED_FIELDS),
+               emis_arrays = collect(FOLDED_FIELDS), flux_arrays = flux_arrays,
                # under `param_coords` lonc is an EQUATION again, not a buffer
                lonc = param_coords ? "" : "NEIRegrid.lonc", variables = keep)
 end
@@ -429,6 +445,9 @@ function lane_buffers(meta, refparam::AbstractDict, C::Int)
         pa[nm] = nm in LANDUSE_F ? zeros(Float64, C, 1) : zeros(Float64, C)
     end
     isempty(meta.lonc) || (pa[meta.lonc] = zeros(Float64, C))
+    # NaN until `gather_fields!` has filled them: a caller that forgets the gather gets a non-finite state,
+    # not a silent zero photolysis.
+    for nm in meta.flux_arrays; pa[nm] = fill(NaN, C, 1, 1); end
     return pa
 end
 
@@ -475,6 +494,24 @@ function gather_forcing!(capbufs, refparam::AbstractDict, cells::Vector{NTuple{3
     end
     (nd4 + nd3) > 0 || error("gather_forcing!: gathered NOTHING -- `refparam` must be " *
                              "the param_arrays DICT (shaped arrays), not forcing_buffers()")
+    return capbufs
+end
+
+"""
+    gather_fields!(capbufs, meta, cells, F) -> capbufs
+
+Fill the lane inputs that the reference build re-evaluates itself (`meta.flux_arrays`: the column photolysis
+component's layer fluxes): `F` maps each name to the reference build's current `[NLON, NLAT, NLEV]` array. Call
+it whenever the reference build has re-evaluated them.
+"""
+function gather_fields!(capbufs, meta, cells::Vector{NTuple{3,Int}}, F::AbstractDict)
+    isempty(meta.flux_arrays) && return capbufs
+    cs = _filled(cells)
+    for nm in meta.flux_arrays
+        src = F[nm]; dst = capbufs[nm]
+        ndims(src) == 3 || error("gather_fields!: `$nm` is $(ndims(src))-D in the reference build; expected [lon, lat, lev]")
+        @inbounds for (l, (i, j, k)) in enumerate(cs); dst[l, 1, 1] = src[i, j, k]; end
+    end
     return capbufs
 end
 

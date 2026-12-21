@@ -604,6 +604,18 @@
           "default": 0.0,
           "description": "GEOS-FP A3cld cloud fraction CLOUD, two bracketing records, NATIVE [time,lev,lat,lon]. 3-hourly mean cadence -> blends with w_A3."
         },
+        "F_QL": {
+          "type": "parameter",
+          "units": "1",
+          "shape": [
+            "gf_t",
+            "gf_lev",
+            "gf_lat",
+            "gf_lon"
+          ],
+          "default": 0.0,
+          "description": "GEOS-FP A3cld cloud liquid water mass fraction QL (kg/kg), two bracketing records, NATIVE [time,lev,lat,lon]. 3-hourly mean cadence -> blends with w_A3."
+        },
         "F_PFLCU": {
           "type": "parameter",
           "units": "kg/m^2/s",
@@ -801,6 +813,16 @@
             "lev"
           ],
           "description": "GEOS-FP A3cld 3-D cloud fraction on the local grid. Constants and formulas are AtmosphericDeposition.jl ext/EarthSciDataExt.jl verbatim."
+        },
+        "QLc": {
+          "type": "unknown",
+          "units": "1",
+          "shape": [
+            "lon",
+            "lat",
+            "lev"
+          ],
+          "description": "GEOS-FP A3cld cloud liquid water mass fraction (kg/kg) on the local grid, blended in time as cloudFracc."
         },
         "qrainc": {
           "type": "unknown",
@@ -54320,6 +54342,98 @@
                       "op": "index",
                       "args": [
                         "F_CLOUD",
+                        2,
+                        "gk",
+                        {
+                          "op": "+",
+                          "args": [
+                            "LAT0",
+                            "gj"
+                          ]
+                        },
+                        {
+                          "op": "+",
+                          "args": [
+                            "LON0",
+                            "gi"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "lhs": "QLc",
+          "rhs": {
+            "op": "faq",
+            "output_idx": [
+              "gi",
+              "gj",
+              "gk"
+            ],
+            "args": [
+              "F_QL"
+            ],
+            "ranges": {
+              "gi": {
+                "from": "lon"
+              },
+              "gj": {
+                "from": "lat"
+              },
+              "gk": {
+                "from": "lev"
+              }
+            },
+            "expr": {
+              "op": "+",
+              "args": [
+                {
+                  "op": "*",
+                  "args": [
+                    {
+                      "op": "-",
+                      "args": [
+                        1.0,
+                        "w_A3"
+                      ]
+                    },
+                    {
+                      "op": "index",
+                      "args": [
+                        "F_QL",
+                        1,
+                        "gk",
+                        {
+                          "op": "+",
+                          "args": [
+                            "LAT0",
+                            "gj"
+                          ]
+                        },
+                        {
+                          "op": "+",
+                          "args": [
+                            "LON0",
+                            "gi"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "op": "*",
+                  "args": [
+                    "w_A3",
+                    {
+                      "op": "index",
+                      "args": [
+                        "F_QL",
                         2,
                         "gk",
                         {
@@ -155171,6 +155285,17 @@
           "type": "unknown",
           "units": "mol/m^3",
           "description": "Air number density P/(R T), the form GEOSChemGasPhase's rate laws take."
+        },
+        "QL": {
+          "type": "parameter",
+          "units": "1",
+          "default": 0.0,
+          "description": "Cloud liquid water mass fraction, kg per kg of air (GEOS-FP A3cld QL, from Transport3D.QLc)."
+        },
+        "LWC_cld": {
+          "type": "unknown",
+          "units": "kg/m^3",
+          "description": "Cloud liquid water content of the air, QL P MW_air / (R T), as in the SIMADy model."
         }
       },
       "equations": [
@@ -155185,6 +155310,263 @@
                 "args": [
                   8.31446261815324,
                   "T"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "LWC_cld",
+          "rhs": {
+            "op": "/",
+            "args": [
+              {
+                "op": "*",
+                "args": [
+                  "QL",
+                  "P",
+                  0.028964
+                ]
+              },
+              {
+                "op": "*",
+                "args": [
+                  8.31446261815324,
+                  "T"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "FullchemAerosolCloudRates": {
+      "variables": {
+        "T": {
+          "type": "parameter",
+          "units": "K",
+          "default": 298.15,
+          "description": "Air temperature (from Transport3D.Tc)."
+        },
+        "num_density": {
+          "type": "parameter",
+          "units": "mol/m^3",
+          "default": 40.9,
+          "description": "Air number density (from FullchemMet.num_density)."
+        },
+        "LWC_cld": {
+          "type": "parameter",
+          "units": "kg/m^3",
+          "default": 0.0,
+          "description": "Cloud liquid water content (from FullchemMet.LWC_cld)."
+        },
+        "P_air": {
+          "type": "unknown",
+          "units": "Pa",
+          "description": "Air pressure num_density R T, as SIMADy's rates form it."
+        },
+        "S_shape": {
+          "type": "unknown",
+          "units": "1",
+          "description": "Vertical shape of the fixed aerosol surface area: 0.022 + 0.978 (max(P - 20000 Pa, 0) / 81325 Pa)^2 (1 at 101325 Pa, 0.022 above 20000 Pa)."
+        },
+        "k_het_N2O5": {
+          "type": "unknown",
+          "units": "1/s",
+          "description": "First-order uptake of N2O5 on the fixed aerosol surface area: S S_shape c_bar gamma / 4, S = 0.0011283 1/m, c_bar = sqrt(21.1729 T / 0.10801), gamma = 0.02 (SIMADy's rate, without its fitted factor)."
+        },
+        "k_het_HO2": {
+          "type": "unknown",
+          "units": "1/s",
+          "description": "First-order uptake of HO2 on the fixed aerosol surface area: S S_shape c_bar gamma / 4, S = 0.0011283 1/m, c_bar = sqrt(21.1729 T / 0.03301), gamma = 0.2 (SIMADy's rate, without its fitted factor)."
+        },
+        "k_het_NO2": {
+          "type": "unknown",
+          "units": "1/s",
+          "description": "First-order uptake of NO2 on the fixed aerosol surface area: S S_shape c_bar gamma / 4, S = 0.0011283 1/m, c_bar = sqrt(21.1729 T / 0.046006), gamma = 0.0001 (SIMADy's rate, without its fitted factor)."
+        },
+        "k_het_NO3": {
+          "type": "unknown",
+          "units": "1/s",
+          "description": "First-order uptake of NO3 on the fixed aerosol surface area: S S_shape c_bar gamma / 4, S = 0.0011283 1/m, c_bar = sqrt(21.1729 T / 0.062004), gamma = 0.01 (SIMADy's rate, without its fitted factor)."
+        },
+        "k_cld1": {
+          "type": "unknown",
+          "units": "1/(ppb*s)",
+          "description": "Cloud SO2 + H2O2 -> SO4, second order: 4.36861e-12 T P_air exp(12534.9 (1/T - 1/298)) LWC_cld 22222.2 (pH 4.5 closed form; SIMADy's rate, without its fitted factor)."
+        }
+      },
+      "equations": [
+        {
+          "lhs": "P_air",
+          "rhs": {
+            "op": "*",
+            "args": [
+              "num_density",
+              8.31446261815324,
+              "T"
+            ]
+          }
+        },
+        {
+          "lhs": "S_shape",
+          "rhs": {
+            "op": "+",
+            "args": [
+              0.022,
+              {
+                "op": "*",
+                "args": [
+                  0.978,
+                  {
+                    "op": "^",
+                    "args": [
+                      {
+                        "op": "/",
+                        "args": [
+                          {
+                            "op": "max",
+                            "args": [
+                              {
+                                "op": "-",
+                                "args": [
+                                  "P_air",
+                                  20000.0
+                                ]
+                              },
+                              0.0
+                            ]
+                          },
+                          81325.0
+                        ]
+                      },
+                      2.0
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "k_het_N2O5",
+          "rhs": {
+            "op": "*",
+            "args": [
+              5.6415e-06,
+              "S_shape",
+              {
+                "op": "sqrt",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      196.02721970187946,
+                      "T"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "k_het_HO2",
+          "rhs": {
+            "op": "*",
+            "args": [
+              5.641500000000001e-05,
+              "S_shape",
+              {
+                "op": "sqrt",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      641.4086640411996,
+                      "T"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "k_het_NO2",
+          "rhs": {
+            "op": "*",
+            "args": [
+              2.8207500000000003e-08,
+              "S_shape",
+              {
+                "op": "sqrt",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      460.2204060339956,
+                      "T"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "k_het_NO3",
+          "rhs": {
+            "op": "*",
+            "args": [
+              2.82075e-06,
+              "S_shape",
+              {
+                "op": "sqrt",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      341.4763563641055,
+                      "T"
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "lhs": "k_cld1",
+          "rhs": {
+            "op": "*",
+            "args": [
+              9.70802125142e-08,
+              "T",
+              "P_air",
+              "LWC_cld",
+              {
+                "op": "exp",
+                "args": [
+                  {
+                    "op": "*",
+                    "args": [
+                      12534.9,
+                      {
+                        "op": "-",
+                        "args": [
+                          {
+                            "op": "/",
+                            "args": [
+                              1.0,
+                              "T"
+                            ]
+                          },
+                          0.003355704697986577
+                        ]
+                      }
+                    ]
+                  }
                 ]
               }
             ]
@@ -155881,6 +156263,13 @@
     },
     {
       "type": "variable_map",
+      "from": "GEOSFP.QL",
+      "to": "Transport3D.F_QL",
+      "transform": "param_to_var",
+      "description": "GEOS-FP A3cld cloud liquid water mass fraction, native records."
+    },
+    {
+      "type": "variable_map",
       "from": "GEOSFP.PFLCU",
       "to": "Transport3D.F_PFLCU",
       "transform": "param_to_var",
@@ -155930,6 +156319,13 @@
     },
     {
       "type": "variable_map",
+      "from": "Transport3D.Tc",
+      "to": "FullchemAerosolCloudRates.T",
+      "transform": "param_to_var",
+      "description": "Air temperature for the uptake and cloud rates."
+    },
+    {
+      "type": "variable_map",
       "from": "Transport3D.Pc",
       "to": "FullchemMet.P",
       "transform": "param_to_var",
@@ -155941,6 +156337,62 @@
       "to": "GEOSChemGasPhase.num_density",
       "transform": "param_to_var",
       "description": "Air number density P/(R T)."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemMet.num_density",
+      "to": "FullchemAerosolCloudRates.num_density",
+      "transform": "param_to_var",
+      "description": "Air number density, from which the rates form the pressure."
+    },
+    {
+      "type": "variable_map",
+      "from": "Transport3D.QLc",
+      "to": "FullchemMet.QL",
+      "transform": "param_to_var",
+      "description": "Cloud liquid water mass fraction on the model grid."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemMet.LWC_cld",
+      "to": "FullchemAerosolCloudRates.LWC_cld",
+      "transform": "param_to_var",
+      "description": "Cloud liquid water content (cloud SO2 + H2O2 reaction)."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemAerosolCloudRates.k_het_N2O5",
+      "to": "GEOSChemGasPhase.k_het_N2O5",
+      "transform": "param_to_var",
+      "description": "First-order uptake of N2O5 on aerosol."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemAerosolCloudRates.k_het_HO2",
+      "to": "GEOSChemGasPhase.k_het_HO2",
+      "transform": "param_to_var",
+      "description": "First-order uptake of HO2 on aerosol."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemAerosolCloudRates.k_het_NO2",
+      "to": "GEOSChemGasPhase.k_het_NO2",
+      "transform": "param_to_var",
+      "description": "First-order uptake of NO2 on aerosol."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemAerosolCloudRates.k_het_NO3",
+      "to": "GEOSChemGasPhase.k_het_NO3",
+      "transform": "param_to_var",
+      "description": "First-order uptake of NO3 on aerosol."
+    },
+    {
+      "type": "variable_map",
+      "from": "FullchemAerosolCloudRates.k_cld1",
+      "to": "GEOSChemGasPhase.k_cld1",
+      "transform": "param_to_var",
+      "description": "Cloud SO2 + H2O2 -> SO4 rate."
     },
     {
       "type": "variable_map",

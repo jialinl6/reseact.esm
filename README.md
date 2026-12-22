@@ -175,15 +175,23 @@ can be declared in either `models` or `reaction_systems`.
   existing diagnostics require unique O3, OH and NO2 state names.
 - Use `variable_map` with `param_to_var` for external inputs. Each field
   needs one producer on (lon, lat, lev) independent of the evolving states.
+  A producer that is a plain number is taken as a constant of the cell.
   Other parameters must be finite scalars in the compiled grid model.
   Model-specific forcing providers, rates and seed mappings are still
   the responsibility of the coupled configuration.
 - The shared PPM optimization checks the standard three-axis transport
   templates and their boundary stencils. It preserves the original flux
   expressions. Disable it for a different stencil.
-- The cell solver uses dense LU on each worker. Check the cost and memory
-  before using a large mechanism. A sparse backend is still pending.
-  At startup the runner warns once if the document, grid (including its
+- The cell solver uses dense LU on each worker by default. For a large
+  mechanism set `RESEACT_CHEM_LU=sparse`: one elimination pattern without
+  pivoting, taken from the symbolic Jacobian and shared by all cells. With
+  the 271 species of `reseact_fullchem.esm` one step attempt takes 43 µs
+  instead of 3.8 ms, and the results agree to round-off.
+- `reseact_fullchem.esm` on the example grid needs about 136 GiB. Most of it
+  is allocated by one thread, so on a node with two memory banks of 128 GB
+  it can fill one bank and make the start-up very slow. Start Julia with
+  `numactl --interleave=all` there.
+- At startup the runner warns once if the document, grid (including its
   origin), or chemistry tolerances differ from the example configuration.
   The warning allows exploratory runs to proceed. Check a new combination
   against a tighter reference before relying on the 75 s cap and decay

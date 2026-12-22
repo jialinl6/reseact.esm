@@ -171,7 +171,7 @@ end
 # NS x NS matrix per cell with a dense pivoted LU. sparse = one shared pattern for every cell (sparse_block.jl): the
 # symbolic Jacobian's entries, the diagonal and the fill of an LU without pivoting, in a fill-reducing species order,
 # with a precomputed elimination program, as KPP does in GEOS-Chem. Used by the shared solver (BlockSparse against
-# BlockDiagonal). For a large
+# BlockDiagonal) and by the independent cells (RESEACT_CELL_CHEM; tools/cell_chemistry/cell_matrix.jl). For a large
 # mechanism (GEOS-Chem fullchem: 272 x 272, 4 % nonzero). Needs RESEACT_JAC=sym (the default). The numbers agree with
 # dense to round-off per solve, not bit for bit (other pivots, other order).
 const CHEM_LU = lowercase(get(ENV, "RESEACT_CHEM_LU", "dense"))

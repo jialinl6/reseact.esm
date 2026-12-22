@@ -4,6 +4,8 @@ import EarthSciAST as EA
 include(joinpath(@__DIR__,"..","rx_band_program.jl"))
 include(joinpath(@__DIR__,"..","..","prototypes","reseact_3d_chem","blockdiag_local.jl"))
 using .BlockDiag
+import LinearSolve, OrdinaryDiffEqRosenbrock
+include(joinpath(@__DIR__,"..","..","prototypes","reseact_3d_chem","sparse_block.jl"))
 const CELL_CHEM = "absolute"
 say(s) = nothing
 include("cell_document.jl")
@@ -84,6 +86,22 @@ end
     @test_throws ErrorException input_map(model,p)
 end
 
+@testset "Constant producers" begin
+    grid = ["lon","lat","lev"]
+    m = Dict{String,Any}("variables"=>Dict{String,Any}(
+            "Met.T"=>Dict{String,Any}("shape"=>grid),"Met.off"=>Dict{String,Any}(),
+            "Met.two"=>Dict{String,Any}("shape"=>[]),"Met.expr"=>Dict{String,Any}()),
+        "equations"=>Any[Dict("lhs"=>"Met.T","rhs"=>1.0),Dict("lhs"=>"Met.off","rhs"=>0.0),
+            Dict("lhs"=>"Met.two","rhs"=>2),Dict("lhs"=>"Met.expr","rhs"=>Dict("op"=>"+","args"=>[1,2]))])
+    # A number on the grid shape stays a field, as does a scalar that is an expression.
+    targets,sources,literal = split_constants(m,["G.a","G.b","G.c","G.d"],["Met.T","Met.off","Met.two","Met.expr"])
+    @test targets == ["G.a","G.d"] && sources == ["Met.T","Met.expr"]
+    @test literal == Dict("G.b"=>0.0,"G.c"=>2.0)
+    p = NamedTuple{Symbol.(("G.a","G.b","G.c"))}((7.,7.,7.))
+    slots,constants = cell_parameters(p,(;),["G.a"],String[],literal)
+    @test slots == [1] && constants == [0.,0.,2.]
+end
+
 # Linear growth gives an analytic check for every species and lets us test
 # the RMS separately from the decay guard. Use a different rate in each cell.
 growth!(du,u,p,t) = (du .= p[1] .* u)
@@ -100,10 +118,10 @@ function fixture(n,nc)
     return cell,src,perm
 end
 
-@testset "Independent cells, $n species" for n in (2,30)
+@testset "Independent cells, $n species, $lu" for n in (2,30), lu in (:dense,:sparse)
     nc = 73 # crosses the worker batch boundary twice
     cell,src,perm = fixture(n,nc)
-    a = cell_solver(cell,src,perm,1e-6,1e-2,300.)
+    a = cell_solver(cell,src,perm,1e-6,1e-2,300.; lu)
     @test diagnostic_range(perm,"Q$n") == 1:perm.NS:perm.N
     @test_throws ErrorException diagnostic_range(perm,"missing")
     @test a.plan.pos == [perm.base_pos["Gas.Q$i"] for i in 1:n]
@@ -169,7 +187,36 @@ end
     order = [cell.vm["Gas.X"],cell.vm["Gas.Y"]]
     w.x[order] = [2.,1.]
     w.f!(w.f0,w.x,w.p,0.)
-    cell_jac!(w.W,w.x,w,plan,0.)
+    J = w.mat.W
+    cell_jac!(J,w.x,w,plan,0.)
     @test w.f0[order] == [-1.,1.]
-    @test w.W[order,order] == [-0.5 0.;0.5 0.]
+    @test J[order,order] == [-0.5 0.;0.5 0.]
+    # the sparse matrix is the same W: compare factor and solve with the dense one
+    sp = sparse_cell(sparse_cell_pattern(plan.scatter,2))
+    b = [3.,-2.]; kd = zeros(2); ks = zeros(2)
+    @test factor_cell!(w.mat,w.x,w,plan,0.,-0.7) && factor_cell!(sp,w.x,w,plan,0.,-0.7)
+    solve_cell!(kd,w.mat,b); solve_cell!(ks,sp,b)
+    @test ks ≈ kd rtol=1e-14
+end
+
+# A pattern as sparse and unsymmetric as a mechanism's, against dense LAPACK: every order, many right-hand sides.
+@testset "Sparse elimination, $order order" for order in (:markowitz,:mindegree,:natural)
+    n = 60
+    entries = Set((i,j) for i in 1:n for j in 1:n if i==j || (7i+13j)%29==0 || j==1 || (i==3 && j<20))
+    pat = BlockSparsePattern(n,entries;order)
+    @test sort(pat.perm) == 1:n && bs_selfcheck(pat) < 1e-12
+    A = zeros(n,n); v = zeros(pat.nnz,1)
+    for (i,j) in entries
+        A[i,j] = i==j ? -(20+i) : sin(3i+j)
+        v[pat.lookup[i,j],1] = A[i,j]
+    end
+    @test _bs_factor!(v,1,pat) == 0
+    b = cos.(1:n); x = copy(b)
+    _bs_solve!(x,0,v,1,pat)
+    @test x ≈ A\b rtol=1e-12
+end
+@testset "Markowitz order fills less than the symmetric order on an arrow pattern" begin
+    n = 40; entries = [(i,j) for i in 1:n for j in 1:n if i==j || i==1 || j==1]
+    @test BlockSparsePattern(n,entries;order=:markowitz).nnz == length(entries)
+    @test BlockSparsePattern(n,entries;order=:natural).nnz == n^2
 end

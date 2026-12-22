@@ -33,7 +33,27 @@ function input_map(model, p)
     return fields, [edges[x] for x in fields], setdiff(names,fields)
 end
 
-function cell_parameters(p, grid_p, targets, fixed)
+# A producer that is a plain number on the grid (e.g. a photolysis rate that is not fed, set to 0) is a constant of
+# the cell, not a field. Returns the remaining field inputs and the constants.
+function split_constants(m,targets,sources)
+    literal = Dict{String,Float64}()
+    for (target,source) in zip(targets,sources)
+        info = get(m["variables"],source,nothing)
+        info === nothing && continue
+        shape = get(info,"shape",nothing)
+        shape === nothing || isempty(shape) || continue
+        eqs = filter(e->e["lhs"]==source,m["equations"])
+        length(eqs) == 1 && only(eqs)["rhs"] isa Real || continue
+        value = Float64(only(eqs)["rhs"])
+        isfinite(value) || error("Expected a finite constant for $source")
+        literal[target] = value
+        say("CONSTANT $target = $value (from $source)")
+    end
+    keep = [!haskey(literal,k) for k in targets]
+    return targets[keep], sources[keep], literal
+end
+
+function cell_parameters(p, grid_p, targets, fixed, literal=Dict{String,Float64}())
     names = String.(collect(keys(p)))
     slots = Dict(k => i for (i,k) in enumerate(names))
     constants = zeros(length(names))
@@ -44,6 +64,9 @@ function cell_parameters(p, grid_p, targets, fixed)
         value isa Real && isfinite(value) || error("Expected a finite grid scalar for $k")
         constants[slots[k]] = value
         say("SCALAR $k = $value")
+    end
+    for (k,value) in literal
+        constants[slots[k]] = value
     end
     return [slots[k] for k in targets], constants
 end
@@ -56,6 +79,7 @@ function input_document(source,model,cell)
     doc = deepcopy(source)
     m = doc["models"]["Flattened"]
     v = m["variables"]; eqs = m["equations"]
+    targets, sources, literal = split_constants(m,targets,sources)
     pending = Set(String.(keys(cell.vm)))
     mass = false
     for eq in eqs
@@ -92,7 +116,7 @@ function input_document(source,model,cell)
         push!(eqs,Dict{String,Any}("lhs"=>lhs,"rhs"=>faq(idx(field))))
         say("MAP $name $field => $(targets[i])")
     end
-    return doc, targets, fixed
+    return doc, targets, fixed, literal
 end
 
 function species_positions(cell,perm)
@@ -105,7 +129,7 @@ function species_positions(cell,perm)
     return pos
 end
 
-function input_program(doc,targets,fixed,cell,grid,perm)
+function input_program(doc,targets,fixed,literal,cell,grid,perm)
     dm = EA.DiscreteMaterializer()
     tm = time()
     f!, u, p, _, vm = EA.build_evaluator(doc; grid.build_kwargs...,materialize_out=dm)
@@ -130,7 +154,7 @@ function input_program(doc,targets,fixed,cell,grid,perm)
     end
     isempty(targets) || sort(order) == 1:perm.NC || error("Invalid grid input ordering")
     @assert length(unique(offsets)) == length(targets)
-    slots, constants = cell_parameters(cell.p,grid.p,targets,fixed)
+    slots, constants = cell_parameters(cell.p,grid.p,targets,fixed,literal)
     # No reaction state may be needed to compute the inputs.
     fill!(u, NaN)
     buffer = Matrix{Float64}(undef,length(targets),perm.NC)

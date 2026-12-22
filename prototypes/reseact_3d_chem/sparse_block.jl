@@ -78,6 +78,34 @@ function _bs_min_degree(n::Int, entries)
     return order
 end
 
+# Markowitz order with the pivots on the diagonal (as KPP): eliminate next the species whose row and column have the
+# smallest product of remaining off-diagonal entries, the bound on the fill it creates. Uses the pattern as it is, not
+# its symmetric closure. Ties: smallest index.
+function _bs_markowitz(n::Int, entries)
+    row = [Set{Int}() for _ in 1:n]; col = [Set{Int}() for _ in 1:n]
+    for (i, j) in entries
+        i == j && continue
+        push!(row[i], j); push!(col[j], i)
+    end
+    alive = trues(n); order = Int[]
+    for _ in 1:n
+        best = 0; bc = typemax(Int)
+        for v in 1:n
+            alive[v] || continue
+            c = length(row[v]) * length(col[v])
+            if c < bc; bc = c; best = v; end
+        end
+        push!(order, best); alive[best] = false
+        R = row[best]; C = col[best]
+        for i in C, j in R
+            i != j && (push!(row[i], j); push!(col[j], i))
+        end
+        for i in C; delete!(row[i], best); end
+        for j in R; delete!(col[j], best); end
+    end
+    return order
+end
+
 """
     BlockSparsePattern(n, entries; order = :mindegree, perm = nothing)
 
@@ -91,8 +119,9 @@ function BlockSparsePattern(n::Int, entries; order::Symbol = :mindegree, perm = 
     for i in 1:n; push!(ent, (i, i)); end
     nstruct = length(ent)
     if perm === nothing
-        perm = order === :mindegree ? _bs_min_degree(n, ent) : order === :natural ? collect(1:n) :
-               error("BlockSparsePattern: order must be :mindegree or :natural")
+        perm = order === :mindegree ? _bs_min_degree(n, ent) : order === :markowitz ? _bs_markowitz(n, ent) :
+               order === :natural ? collect(1:n) :
+               error("BlockSparsePattern: order must be :mindegree, :markowitz or :natural")
     else
         perm = collect(Int, perm)
         (length(perm) == n && sort(perm) == 1:n) || error("BlockSparsePattern: perm is not a permutation of 1:$n")
@@ -276,29 +305,34 @@ LinearAlgebra.generic_lufact!(A::BlockSparse, pivot = LinearAlgebra.NoPivot(); c
     LinearSolve.generic_lufact!(A, pivot, nothing; check = check)
 LinearAlgebra.lu!(A::BlockSparse, args...; check = false, kwargs...) = LinearSolve.generic_lufact!(A, nothing, nothing; check = check)
 
+# One block's solve, in place in x[base+1 : base+n] (original species order).
+@inline function _bs_solve!(x, base::Int, v::AbstractMatrix, c::Int, pat::BlockSparsePattern)
+    n = pat.n; rowptr = pat.rowptr; colorig = pat.colorig; diag = pat.diag; perm = pat.perm
+    @inbounds for k in 1:n
+        s = x[base + perm[k]]
+        for p in rowptr[k]:(diag[k] - 1)
+            s = muladd(-v[p, c], x[base + colorig[p]], s)
+        end
+        x[base + perm[k]] = s
+    end
+    @inbounds for k in n:-1:1
+        s = x[base + perm[k]]
+        for p in (diag[k] + 1):(rowptr[k + 1] - 1)
+            s = muladd(-v[p, c], x[base + colorig[p]], s)
+        end
+        x[base + perm[k]] = s / v[diag[k], c]
+    end
+    return nothing
+end
+
 # x = A \ b, cell by cell: forward substitution with the unit lower factor, back substitution with the upper,
 # done in x itself at the ORIGINAL positions (the permuted value of row k lives at x[base + perm[k]]).
 function LinearAlgebra.ldiv!(x::AbstractVector, F::BlockSparseLU, b::AbstractVector)
     length(x) == length(b) == size(F, 1) || throw(DimensionMismatch("ldiv!: sizes differ"))
     x === b || copyto!(x, b)
     pat = F.pat; v = F.vals; n = pat.n
-    rowptr = pat.rowptr; colorig = pat.colorig; diag = pat.diag; perm = pat.perm
     _bs_foreach(size(v, 2), F.alg) do c
-        base = (c - 1) * n
-        @inbounds for k in 1:n
-            s = x[base + perm[k]]
-            for p in rowptr[k]:(diag[k] - 1)
-                s = muladd(-v[p, c], x[base + colorig[p]], s)
-            end
-            x[base + perm[k]] = s
-        end
-        @inbounds for k in n:-1:1
-            s = x[base + perm[k]]
-            for p in (diag[k] + 1):(rowptr[k + 1] - 1)
-                s = muladd(-v[p, c], x[base + colorig[p]], s)
-            end
-            x[base + perm[k]] = s / v[diag[k], c]
-        end
+        _bs_solve!(x, (c - 1) * n, v, c, pat)
         return nothing
     end
     return x

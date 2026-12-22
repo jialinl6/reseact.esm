@@ -8,6 +8,7 @@ const CELL_TAB = OrdinaryDiffEqRosenbrock.Rosenbrock23Tableau(Float64)
 const CELL_H_MAX = 75.0
 const CELL_RULE = Val(Symbol(CELL_CHEM))
 const CELL_PIVOT = LinearSolve.GenericLUFactorization().pivot
+include("cell_matrix.jl")
 
 # Each worker owns its generated functions (they cache parameter-dependent terms)
 # and all mutable scratch. Only immutable indexing data and forcing are shared.
@@ -23,7 +24,7 @@ function reaction_plan(cell,perm)
     return (;pos,jp,scatter,umap=band.umap,stride=perm.NS)
 end
 
-function cell_worker(cell,constants)
+function cell_worker(cell,constants; mat=dense_cell(length(cell.u0)))
     n = length(cell.u0)
     vec() = zeros(n)
     return (;f! = deepcopy(cell.f!), fj! = deepcopy(cell.band.fJ),
@@ -31,7 +32,7 @@ function cell_worker(cell,constants)
             k1=vec(), k2=vec(), k3=vec(), b=vec(),
             uj=copy(cell.band.uj), dj=similar(cell.band.uj),
             p=copy(constants), pj=zeros(length(cell.band.pJ)),
-            W=zeros(n,n), piv=zeros(Int,n))
+            mat)
 end
 
 @inline function bind_cell!(w,plan,src,c)
@@ -41,29 +42,12 @@ end
     end
 end
 
-function cell_jac!(J,x,w,plan,t)
-    @inbounds for i in eachindex(x)
-        w.uj[plan.umap[i]] = x[i]
-    end
-    w.fj!(w.dj,w.uj,w.pj,t)
-    fill!(J,0.)
-    @inbounds for (s,i,j) in plan.scatter
-        J[i,j] += w.dj[s]
-    end
-    nothing
-end
-
 # Keep x and f0 intact until this attempt has passed the error test.
 OrdinaryDiffEqRosenbrock.@muladd function attempt!(w,plan,t,h,atol,rtol,::Val{rule}) where {rule}
-    (;x,y,f0,f1,f2,k1,k2,k3,b,W,piv,p) = w
+    (;x,y,f0,f1,f2,k1,k2,k3,b,mat,p) = w
     shift = -inv(h*CELL_TAB.d)
-    cell_jac!(W,x,w,plan,t)
-    @inbounds for i in eachindex(x)
-        W[i,i] += shift
-    end
-    lu = LinearSolve.generic_lufact!(W,CELL_PIVOT,piv;check=false)
-    iszero(lu.info) || return Inf
-    BlockDiag.ldiv_factors!(k1,W,piv,f0)
+    factor_cell!(mat,x,w,plan,t,shift) || return Inf
+    solve_cell!(k1,mat,f0)
     @inbounds for i in eachindex(x)
         k1[i] *= shift
         y[i] = x[i] + (h/2)*k1[i]
@@ -72,7 +56,7 @@ OrdinaryDiffEqRosenbrock.@muladd function attempt!(w,plan,t,h,atol,rtol,::Val{ru
     @inbounds for i in eachindex(x)
         b[i] = f1[i]-k1[i]
     end
-    BlockDiag.ldiv_factors!(k2,W,piv,b)
+    solve_cell!(k2,mat,b)
     @inbounds for i in eachindex(x)
         k2[i] = k2[i]*shift + k1[i]
         y[i] = x[i] + h*k2[i]
@@ -81,7 +65,7 @@ OrdinaryDiffEqRosenbrock.@muladd function attempt!(w,plan,t,h,atol,rtol,::Val{ru
     @inbounds for i in eachindex(x)
         b[i] = f2[i] - CELL_TAB.c₃₂*(k2[i]-f1[i]) - 2*(k1[i]-f0[i])
     end
-    BlockDiag.ldiv_factors!(k3,W,piv,b)
+    solve_cell!(k3,mat,b)
     total = 0.
     peak = 0.
     @inbounds for i in eachindex(x)
@@ -135,10 +119,15 @@ function integrate_cell!(w,plan,t,dt,guess,atol,rtol,rule=CELL_RULE)
     return (;accepted,rejected,first,largest)
 end
 
-function cell_solver(cell,src,perm,atol,rtol,dt; nt=Threads.nthreads())
+function cell_solver(cell,src,perm,atol,rtol,dt; nt=Threads.nthreads(), lu=:dense)
+    lu in (:dense,:sparse) || error("The cell matrix must be dense or sparse, got $lu")
     plan = reaction_plan(cell,perm)
-    workers = [cell_worker(cell,src.constants) for _ in 1:nt]
-    say("CELL linear solver dense LU, n=$(length(plan.pos)), stored entries=$(length(cell.band.prototype.nzval)), workers=$nt")
+    ns = length(plan.pos)
+    shared = lu === :sparse ? sparse_cell_pattern(plan.scatter,ns) : nothing
+    workers = [cell_worker(cell,src.constants; mat=lu === :sparse ? sparse_cell(shared) : dense_cell(ns)) for _ in 1:nt]
+    say("CELL linear solver $lu LU, n=$ns, stored entries=$(length(cell.band.prototype.nzval)), workers=$nt")
+    lu === :sparse && say("CELL sparse pattern: $(shared.pat.nnz) entries with fill, $(length(shared.pat.lpos)) eliminations, " *
+        "$(length(shared.pat.uij)) updates per factorization, self-check $(round(shared.check,sigdigits=2))")
     n = perm.NC
     # RuntimeGeneratedFunctions looks up the original bodies through weak
     # references during compilation. Retain those originals alongside copies.

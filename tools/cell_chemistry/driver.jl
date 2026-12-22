@@ -36,7 +36,7 @@ function validate_cell_mode()
             "TRANS_ALG"=>"ssprk22", "FORCING_TIME"=>"midstep", "TRANSPORT_FORCING_TIME"=>"midstep",
             "CHEM_ALG"=>"rosenbrock23", "KEEP_SOLVER"=>"2", "FIRST_DT"=>"macro,first",
             "CHEM_CONTROL"=>"standard", "CHEM_NORM"=>"cell", "CHEM_STEP"=>"library",
-            "W_BUILD"=>"generic", "CHEM_LOOP"=>"library")
+            "W_BUILD"=>"generic", "CHEM_LOOP"=>"library", "BAND"=>"csr")
         actual = lowercase(get(ENV, "RESEACT_" * key, expected))
         actual == expected || error("RESEACT_CELL_CHEM=$CELL_CHEM is incompatible with RESEACT_$key=$actual")
     end
@@ -51,9 +51,9 @@ function build_cell_split(grid,source,perm,state,transport,model)
     cell = mktempdir() do dir
         cell_model(joinpath(dir, "cell_chem.esm"), model, MODEL)
     end
-    doc,targets,fixed = input_document(source,model,cell)
-    fields = input_program(doc,targets,fixed,cell,grid,perm)
-    chem = cell_solver(cell,fields,perm,ATOL_CHEM,RTOL_CHEM,MACRO_DT)
+    doc,targets,fixed,literal = input_document(source,model,cell)
+    fields = input_program(doc,targets,fixed,literal,cell,grid,perm)
+    chem = cell_solver(cell,fields,perm,ATOL_CHEM,RTOL_CHEM,MACRO_DT; lu=Symbol(CHEM_LU))
     stops = Set(round.(grid.tstops; digits=6))
     TFORCE[] = T0+MACRO_DT/2
     it = OpSplit._direct_build(SciMLBase.ODEFunction(transport),state,T0,MACRO_DT,

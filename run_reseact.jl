@@ -717,6 +717,7 @@ end
 
 const CELL_DIR = joinpath(REPO,"tools","cell_chemistry")
 include(joinpath(CELL_DIR,"cell_document.jl"))
+include(joinpath(CELL_DIR,"measure.jl"))
 if SHARE_PPM
     include(joinpath(CELL_DIR,"shared_faces.jl"))
     include(joinpath(CELL_DIR,"shared_edges.jl"))
@@ -778,12 +779,14 @@ FJ_CLOCK && (fj_param_arrays["FJColumn.tclock"] = [T0 + MACRO_DT / 2])
 FJ_CLOCK && say("    FJColumn.tclock: the photolysis component's time comes from a step-clock buffer (written per macro step)")
 tb = time()
 # The input materializer replaces the whole-grid chemical RHS in cell mode.
+build_measure("before_transport")
 transport_doc = SHARE_PPM ? shared_edges!(shared_faces(docs[1])) : docs[1]
 run_docs = CELL_ENABLED ? [transport_doc] : [transport_doc, docs[2]]
 run = build_split_run(run_docs, (T0, T_END);
     providers = ff.providers, const_arrays = ff.const_arrays,
     parameters = ff.parameters, slice = SLICE, param_arrays = fj_param_arrays)
 say(@sprintf("BUILD %.2f s  nstates=%d", time() - tb, length(run.u0)))
+build_measure("transport"; collect_heap=true)
 
 # RESEACT_JAC=sym: the band program of the chemistry part, built :inplace from the
 # SAME split part, overrides and live buffers as part 2's RHS (run.build_kwargs),
@@ -859,6 +862,7 @@ end
 # only contiguous once the state is permuted species-major -> cell-major).
 # --------------------------------------------------------------------------- #
 P = cellmajor_perm(run.var_map)
+build_measure("permutation")
 # RESEACT_REORDER: how the state is moved between the solvers' order (cell-major) and the model functions' order
 # (species-major) around every right-hand-side and Jacobian call: two passes over the whole state per
 # right-hand-side call (1.87 million values each at 143,820 cells), one per Jacobian. serial (default, as before)
@@ -1308,6 +1312,7 @@ end
 
 # --------------------------------------------------------------------------- #
 const CELL_SPLIT = CELL_ENABLED ? build_cell_split(run,docs[2],P,u,f_trans_run!,CELL_SOURCE) : nothing
+build_measure("ready"; collect_heap=true)
 # The macro-step loop.
 # --------------------------------------------------------------------------- #
 say("  t_hours  cos_sza     O3_min     O3_mean     O3_max      OH_max     NO2_mean  | rms_int  rms_wall  worst_int @cell_int    wall_s")
@@ -1319,6 +1324,8 @@ nrT = 0; nrC = 0                                  # rejected inner steps, transp
 t = T0
 while t < T_END - 1e-9
     global nstep += 1
+    local step_start = CELL_PROFILE ? time_ns() : 0x0000000000000000
+    local step_gc = CELL_PROFILE ? Base.gc_time_ns() : 0
     tnext = min(t + MACRO_DT, T_END)
     # Read only under RESEACT_FORCING_TIME / RESEACT_TRANSPORT_FORCING_TIME=midstep. A
     # bisected macro step keeps the midpoint of the WHOLE step [t, tnext] for both
@@ -1387,10 +1394,17 @@ while t < T_END - 1e-9
     global u = res.u; global nT += res.naT; global nC += res.naC
     global nrT += res.nrT; global nrC += res.nrC
     global t = tnext
+    local model_end = CELL_PROFILE ? time_ns() : step_start
     report(t, u, time() - ts)
+    local report_end = CELL_PROFILE ? time_ns() : step_start
     if nstep % OUT_EVERY == 0
         sink_put!(t, u)
         sink === nothing || (nstep % (OUT_EVERY * FLUSH_EVERY) == 0 && EA.sink_flush!(sink))
+    end
+    if CELL_PROFILE
+        local step_end = time_ns()
+        say(@sprintf("WALL step=%d model=%.6f report=%.6f output=%.6f gc=%.6f", nstep, (model_end-step_start)*1e-9, (report_end-model_end)*1e-9, (step_end-report_end)*1e-9, (Base.gc_time_ns()-step_gc)*1e-9))
+        (nstep == 1 || nstep % OUT_EVERY == 0) && build_measure("step$nstep")
     end
 end
 solve_s = time() - ts

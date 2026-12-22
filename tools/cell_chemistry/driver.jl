@@ -51,9 +51,12 @@ function build_cell_split(grid,source,perm,state,transport,model)
     cell = mktempdir() do dir
         cell_model(joinpath(dir, "cell_chem.esm"), model, MODEL)
     end
+    build_measure("cell_jacobian")
     doc,targets,fixed,literal = input_document(source,model,cell)
     fields = input_program(doc,targets,fixed,literal,cell,grid,perm)
+    build_measure("inputs"; collect_heap=true)
     chem = cell_solver(cell,fields,perm,ATOL_CHEM,RTOL_CHEM,MACRO_DT; lu=Symbol(CHEM_LU))
+    build_measure("workers")
     stops = Set(round.(grid.tstops; digits=6))
     TFORCE[] = T0+MACRO_DT/2
     it = OpSplit._direct_build(SciMLBase.ODEFunction(transport),state,T0,MACRO_DT,
@@ -68,14 +71,22 @@ function advance_cells!(solver,state,t,tf,mid,refresh!)
     (;it,chem,stops) = solver
     dt = tf-t
     @assert dt == MACRO_DT && mid == t+dt/2
+    start = CELL_PROFILE ? time_ns() : 0x0000000000000000
     OpSplit._direct_restart!(it,t,tf,(),())
     n0,r0 = it.stats.naccept,it.stats.nreject
     passed,_ = OpSplit._direct_half!(it,state,t,dt,0.,nothing,'T',t)
     passed && it.t==tf && it.stats.naccept==n0+1 && it.stats.nreject==r0 ||
         error("SSPRK22 transport failed at t=$t")
+    trans = CELL_PROFILE ? time_ns() : start
     extract!(chem.src,mid)
+    inputs = CELL_PROFILE ? time_ns() : start
     chemistry!(state,it.u,chem,mid,dt)
+    reacted = CELL_PROFILE ? time_ns() : start
     round(tf;digits=6) in stops && refresh!(tf)
+    if CELL_PROFILE
+        finish = time_ns()
+        say(@sprintf("PHASE t=%.0f transport=%.6f inputs=%.6f chemistry=%.6f refresh=%.6f", tf, (trans-start)*1e-9, (inputs-trans)*1e-9, (reacted-inputs)*1e-9, (finish-reacted)*1e-9))
+    end
     return (;u=state,naT=1,nrT=0,naC=sum(chem.na),nrC=sum(chem.nr),
             retcode=SciMLBase.ReturnCode.Success)
 end

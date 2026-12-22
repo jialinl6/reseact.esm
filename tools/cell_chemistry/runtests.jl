@@ -9,6 +9,7 @@ include(joinpath(@__DIR__,"..","..","prototypes","reseact_3d_chem","sparse_block
 const CELL_CHEM = "absolute"
 say(s) = nothing
 include("cell_document.jl")
+include("measure.jl")
 include("driver.jl")
 
 @testset "Independent chemistry validation warning" begin

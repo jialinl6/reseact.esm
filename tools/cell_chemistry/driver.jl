@@ -54,6 +54,9 @@ function build_cell_split(grid,source,perm,state,transport,model)
     end
     build_measure("cell_jacobian")
     doc,targets,fixed,literal = input_document(source,model,cell)
+    if grid.var_map isa CellGrid
+        prune_unread_observeds!(doc,"")
+    end
     fields = input_program(doc,targets,fixed,literal,cell,grid,perm)
     build_measure("inputs"; collect_heap=true)
     chem = cell_solver(cell,fields,perm,ATOL_CHEM,RTOL_CHEM,MACRO_DT; lu=Symbol(CHEM_LU))

@@ -723,6 +723,7 @@ include(joinpath(CELL_DIR,"measure.jl"))
 if SHARE_PPM
     include(joinpath(CELL_DIR,"shared_faces.jl"))
     include(joinpath(CELL_DIR,"shared_edges.jl"))
+    include(joinpath(CELL_DIR,"transport_batches.jl"))
 end
 if CELL_ENABLED
     include(joinpath(CELL_DIR,"grid_layout.jl"))
@@ -789,11 +790,19 @@ FJ_CLOCK && say("    FJColumn.tclock: the photolysis component's time comes from
 tb = time()
 # The input materializer replaces the whole-grid chemical RHS in cell mode.
 build_measure("before_transport")
-transport_doc = SHARE_PPM ? shared_edges!(shared_faces(docs[1])) : docs[1]
+const TRANSPORT_WIDTH = parse(Int,get(ENV,"RESEACT_TRANSPORT_WIDTH","0"))
+TRANSPORT_WIDTH >= 0 || error("Invalid RESEACT_TRANSPORT_WIDTH")
+TRANSPORT_WIDTH == 0 || (CELL_ENABLED && SHARE_PPM) || error("Batching needs shared PPM and independent cells")
+batches = TRANSPORT_WIDTH == 0 ? nothing : transport_batches(docs[1],TRANSPORT_WIDTH)
+transport_source = batches === nothing ? docs[1] : batches.doc
+transport_doc = SHARE_PPM ? shared_edges!(shared_faces(transport_source)) : transport_source
 run_docs = CELL_ENABLED ? [transport_doc] : [transport_doc, docs[2]]
 run = build_split_run(run_docs, (T0, T_END);
     providers = ff.providers, const_arrays = ff.const_arrays,
     parameters = ff.parameters, slice = SLICE, param_arrays = fj_param_arrays)
+if batches !== nothing
+    run = expand_transport(run,batches.columns)
+end
 say(@sprintf("BUILD %.2f s  nstates=%d", time() - tb, length(run.u0)))
 build_measure("transport"; collect_heap=true)
 

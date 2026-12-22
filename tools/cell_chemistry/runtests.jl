@@ -250,3 +250,34 @@ include("checkpoint.jl")
         @test_throws ErrorException cell_checkpoint!(:write,path,"metadata",[0.,1.])
     end
 end
+
+include("transport_batches.jl")
+import ForwardDiff
+@testset "Transport batches preserve every block and derivative" begin
+    # Deliberately unsorted compiler blocks, two classes, uneven lengths.
+    vm = EA.StateLayout(String[],[k=>([1,1,1],[3,2,2]) for k in ["q3",AIR_FIELD,"q1"]])
+    cols = [["q1","q4","q5"],["q3","q2"]]
+    rhs!(du,u,p,t) = begin
+        for i in 1:12
+            du[i] = u[i]*u[12+i] + p
+            du[12+i] = -u[12+i]
+            du[24+i] = u[24+i]*u[12+i] + t
+        end
+    end
+    small = (;var_map=vm,funcs=(rhs!,),u0=repeat([3.,0.,1.],inner=12))
+    full = expand_transport(small,cols)
+    @test full.u0 == repeat([0.,1.,3.,3.,1.,1.],inner=12)
+    function evaluate(x)
+        y=similar(x)
+        only(full.funcs)(y,x,5.,3.)
+        return y
+    end
+    function reference(x)
+        a=x[1:12]
+        vcat(-a,[x[(12*i+1):(12*i+12)].*a .+ (i in (2,3) ? 5. : 3.) for i in 1:5]...)
+    end
+    x=collect(1.:72.)
+    @test evaluate(x)==reference(x)
+    @test ForwardDiff.jacobian(evaluate,x)==ForwardDiff.jacobian(reference,x)
+    @test_throws ErrorException check_reads(Dict("a"=>["q1"]),Dict("q1"=>"q1"),"q2")
+end

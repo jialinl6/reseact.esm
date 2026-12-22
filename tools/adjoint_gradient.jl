@@ -164,6 +164,10 @@
 #                         transport's inputs (see `trans_theta`), under the same
 #                         RESEACT_SUBCYCLE / RESEACT_BUCKET rules.
 # ===========================================================================
+# This driver builds its own time integration and cannot replay native per-cell steps.
+get(ENV, "RESEACT_CELL_CHEM", "off") == "off" ||
+    error("The adjoint driver does not support RESEACT_CELL_CHEM. Independent cells are native forward only. " *
+          "Unset the option to run this driver's own solver, which produces a different trajectory.")
 import Pkg
 const REPO = normpath(joinpath(@__DIR__, ".."))
 Pkg.activate(get(ENV, "RESEACT_RXENV", joinpath(REPO, "run-model-jl")); io = devnull)

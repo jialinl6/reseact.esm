@@ -61,6 +61,9 @@
 # 10x-slow run look normal.
 #
 # Env:
+#   RESEACT_CELL_CHEM  off (shared), absolute or combined (independent cells)
+#   RESEACT_SHARE_PPM  1 shares PPM faces and edges, 0 keeps the original expressions
+#                      (default 1 with independent cells, 0 otherwise)
 #   RESEACT_MODEL      .esm to run                    (default: repo-root reseact.esm)
 #   RESEACT_CHEM       name of the chemistry system in the document (default "SuperFast"); the digest
 #                      columns are its O3, OH and NO2
@@ -155,6 +158,24 @@ include(joinpath(REPO, "tools", "seed_state.jl"))
 say(s) = (println(s); flush(stdout))
 
 const MODEL      = get(ENV, "RESEACT_MODEL", joinpath(REPO, "reseact.esm"))
+# Optional independent-cell chemistry. Keep the shared solver's defaults intact.
+const CELL_CHEM = get(ENV, "RESEACT_CELL_CHEM", "off")
+CELL_CHEM in ("off", "absolute", "combined") ||
+    error("RESEACT_CELL_CHEM must be off, absolute or combined")
+const CELL_ENABLED = CELL_CHEM != "off"
+const SHARE_PPM = let option = get(ENV,"RESEACT_SHARE_PPM",CELL_ENABLED ? "1" : "0")
+    option in ("0","1") || error("RESEACT_SHARE_PPM must be 0 or 1")
+    option == "1"
+end
+# RESEACT_CHEM_LU: how a cell's chemistry matrix is stored and factorised. dense (default, as before) = a full
+# NS x NS matrix per cell with a dense pivoted LU. sparse = one shared pattern for every cell (sparse_block.jl): the
+# symbolic Jacobian's entries, the diagonal and the fill of an LU without pivoting, in a fill-reducing species order,
+# with a precomputed elimination program, as KPP does in GEOS-Chem. Used by the shared solver (BlockSparse against
+# BlockDiagonal). For a large
+# mechanism (GEOS-Chem fullchem: 272 x 272, 4 % nonzero). Needs RESEACT_JAC=sym (the default). The numbers agree with
+# dense to round-off per solve, not bit for bit (other pivots, other order).
+const CHEM_LU = lowercase(get(ENV, "RESEACT_CHEM_LU", "dense"))
+CHEM_LU in ("dense", "sparse") || error("RESEACT_CHEM_LU must be dense or sparse, got $CHEM_LU")
 const LABEL      = get(ENV, "RESEACT_LABEL", "reseact")
 # One week of GEOS-FP, starting 01:30Z on the epoch day (RESEACT_EPOCH, default
 # 2016-01-01). T0=5400 is not arbitrary:
@@ -217,7 +238,7 @@ const RTOL, ATOL, ATOL_T = 1e-4, 1e-9, 1e-6
 # RESEACT_RTOL_CHEM: relative tolerance of the chemistry half only (default = RTOL,
 # so nothing changes when it is unset). GEOS-Chem's own chemistry runs at 1e-2
 # (fullchem_mod.F90: RTOL = 1e-2 * KppTolScale). The transport half keeps RTOL.
-const RTOL_CHEM = parse(Float64, get(ENV, "RESEACT_RTOL_CHEM", string(RTOL)))
+const RTOL_CHEM = parse(Float64, get(ENV, "RESEACT_RTOL_CHEM", CELL_ENABLED ? "1e-2" : string(RTOL)))
 # RESEACT_RTOL_TRANS: relative tolerance of the transport half (default = RTOL = 1e-4, so nothing changes when
 # it is unset). The transport's adaptive solver takes more than one step per 300 s macro step, and rejects
 # steps, where a whole 300 s step misses this tolerance (0.5 x 0.625 in July: 1.5 steps and 0.4 rejections per
@@ -228,7 +249,7 @@ const RTOL_TRANS = parse(Float64, get(ENV, "RESEACT_RTOL_TRANS", string(RTOL)))
 # (1e-9), so nothing changes when it is unset. The MTK paper version passes no absolute tolerance to its
 # chemistry solver, which then takes the solver library's default, 1e-6; GEOS-Chem's is 1e-2 molec/cm3, which
 # is far below either, so there the relative tolerance decides everywhere.
-const ATOL_CHEM = parse(Float64, get(ENV, "RESEACT_ATOL_CHEM", string(ATOL)))
+const ATOL_CHEM = parse(Float64, get(ENV, "RESEACT_ATOL_CHEM", CELL_ENABLED ? "1e-6" : string(ATOL)))
 # GENERIC LU, not LUFactorization: on the BlockDiagonal W, LUFactorization calls
 # the non-mutating lu(W), which copies every cell's block into a fresh result one
 # block at a time; GenericLUFactorization reaches EarthSciMLBase's fused
@@ -287,6 +308,8 @@ end
 # pivot) is done by the library's routine. The weights the library computes for iterative linear solvers
 # (`cache.weight`) are not computed: the direct solve does not read them.
 const CHEM_STEP = lowercase(get(ENV, "RESEACT_CHEM_STEP", "library"))
+(CHEM_LU == "dense" || JACMODE == "sym") || error("RESEACT_CHEM_LU=sparse needs RESEACT_JAC=sym")
+(CHEM_LU == "dense" || CHEM_STEP != "fused") || error("RESEACT_CHEM_STEP=fused factorises dense blocks itself; it does not take RESEACT_CHEM_LU=sparse")
 CHEM_STEP in ("library", "threaded", "fused") || error("RESEACT_CHEM_STEP must be library, threaded or fused, got $CHEM_STEP")
 if CHEM_STEP == "threaded"
     POLYESTER_OK || error("RESEACT_CHEM_STEP=threaded needs Polyester")
@@ -692,6 +715,19 @@ function cos_sza(t, lat, lon)
     return clamp(sin(D2R * lat) * sin(dec) + cos(D2R * lat) * cos(dec) * cos(w), -1, 1)
 end
 
+const CELL_DIR = joinpath(REPO,"tools","cell_chemistry")
+include(joinpath(CELL_DIR,"cell_document.jl"))
+if SHARE_PPM
+    include(joinpath(CELL_DIR,"shared_faces.jl"))
+    include(joinpath(CELL_DIR,"shared_edges.jl"))
+end
+if CELL_ENABLED
+    include(joinpath(CELL_DIR,"driver.jl"))
+    validate_cell_mode()
+    const CELL_SOURCE = JSON3.read(read(MODEL,String), Dict{String,Any})
+    say("    cell chemistry lift = $(cell_components(CELL_SOURCE).root)")
+end
+say("    shared PPM faces and edges = $SHARE_PPM")
 const NDAYS = forcing_days_for(T0, T_END)
 say("=== $LABEL : build ($(basename(MODEL))) grid=$(GRID_MP["NLON"])x$(GRID_MP["NLAT"])x$NLEV_EFF " *
     "T0=$(round(Int,T0)) window=$(round(SOLVE_SECS/3600, digits=2)) h macro_dt=$(round(Int,MACRO_DT)) ===")
@@ -741,7 +777,10 @@ fj_param_arrays = Dict{String,Any}()
 FJ_CLOCK && (fj_param_arrays["FJColumn.tclock"] = [T0 + MACRO_DT / 2])
 FJ_CLOCK && say("    FJColumn.tclock: the photolysis component's time comes from a step-clock buffer (written per macro step)")
 tb = time()
-run = build_split_run(docs, (T0, T_END);
+# The input materializer replaces the whole-grid chemical RHS in cell mode.
+transport_doc = SHARE_PPM ? shared_edges!(shared_faces(docs[1])) : docs[1]
+run_docs = CELL_ENABLED ? [transport_doc] : [transport_doc, docs[2]]
+run = build_split_run(run_docs, (T0, T_END);
     providers = ff.providers, const_arrays = ff.const_arrays,
     parameters = ff.parameters, slice = SLICE, param_arrays = fj_param_arrays)
 say(@sprintf("BUILD %.2f s  nstates=%d", time() - tb, length(run.u0)))
@@ -768,14 +807,14 @@ BAND_MODE in ("csr", "lanes") || error("RESEACT_BAND must be csr or lanes, got $
 const BAND_ORDER = Symbol(lowercase(get(ENV, "RESEACT_BAND_ORDER", "mindegree")))
 const BAND_CHECK = get(ENV, "RESEACT_BAND_CHECK", "0") == "1"
 (BAND_MODE == "csr" || JACMODE == "sym") || error("RESEACT_BAND=lanes needs RESEACT_JAC=sym")
-(BAND_MODE == "csr" || lowercase(get(ENV, "RESEACT_CHEM_LU", "dense")) == "sparse") ||
+(BAND_MODE == "csr" || CHEM_LU == "sparse") ||
     error("RESEACT_BAND=lanes needs RESEACT_CHEM_LU=sparse")
 BAND = nothing; BANDL = nothing
 # With the column photolysis component in the model (FJ_CLOCK) the Jacobian program takes its 18 layer fluxes
 # as inputs instead of building and evaluating a second copy of the column solver (tools/fj_flux_inputs.jl):
 # the fluxes depend on no state, so they are no part of the Jacobian. Set up once here for both band builds
 # (csr and lanes), as the column version's runner sets it up for csr.
-fj_jacin = JACMODE == "sym" && FJ_CLOCK
+fj_jacin = !CELL_ENABLED && JACMODE == "sym" && FJ_CLOCK
 fj_jac_bufs = Dict{String,Array{Float64}}()
 band_tf = identity
 if fj_jacin
@@ -789,7 +828,7 @@ if fj_jacin
                     d)
 end
 fj_band_kw(kw) = fj_jacin ? (; kw..., param_arrays = merge(run.build_kwargs.param_arrays, fj_jac_bufs)) : kw
-if JACMODE == "sym" && (BAND_MODE == "csr" || BAND_CHECK)
+if !CELL_ENABLED && JACMODE == "sym" && (BAND_MODE == "csr" || BAND_CHECK)
     tj = time()
     band_kw = fj_band_kw((; run.build_kwargs..., materialize_out = EA.DiscreteMaterializer()))
     BAND = band_program(parts[2]; source_layout = (u0 = run.u0, p = run.p, var_map = run.var_map),
@@ -803,7 +842,7 @@ if JACMODE == "sym" && (BAND_MODE == "csr" || BAND_CHECK)
                  time() - tj, BAND.timings.doc, BAND.timings.build, BAND.timings.pattern,
                  BAND.timings.scatter, BAND))
 end
-if JACMODE == "sym" && BAND_MODE == "lanes"
+if !CELL_ENABLED && JACMODE == "sym" && BAND_MODE == "lanes"
     tj = time()
     BANDL = band_program_lanes(parts[2]; source_layout = (u0 = run.u0, p = run.p, var_map = run.var_map),
                                build_kwargs = fj_band_kw((; run.build_kwargs..., materialize_out = EA.DiscreteMaterializer())),
@@ -826,49 +865,43 @@ P = cellmajor_perm(run.var_map)
 # = on one thread. threaded = the same copies, a cell's values per task, on Polyester's worker pool
 # (cellmajor_rhs_blocks; block_sym_jac's gather_on_alg, so under RESEACT_JAC=sym only for the Jacobian). Pure
 # copies of the same values to the same places, so the same numbers.
-const REORDER = lowercase(get(ENV, "RESEACT_REORDER", "serial"))
+const REORDER = lowercase(get(ENV, "RESEACT_REORDER", CELL_ENABLED ? "threaded" : "serial"))
 REORDER in ("serial", "threaded") || error("RESEACT_REORDER must be serial or threaded, got $REORDER")
 f_trans_cm! = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[1], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
                                       cellmajor_rhs(run.funcs[1], P.sm_of_cm)
-f_chem_cm!  = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
-                                      cellmajor_rhs(run.funcs[2], P.sm_of_cm)
-# The chemistry W's block LU and solve run on Polyester's worker pool (MapPolyester), the pool EarthSciAST's kernels
-# use: handed to ordinary Julia tasks between those kernels they wait on its spinning workers and run nearly serially.
-# Bit-identical digest, 20% off the CONUS time loop on top of the generic LU. Needs an EarthSciMLBase checkout with
-# MapPolyester (src/map_algorithm.jl + ext/polyester_map.jl; see README). Under sym the Jacobian's per-cell block fill
-# runs on the same map (block_sym_jac).
-# RESEACT_CHEM_LU: how a cell's chemistry matrix is stored and factorised. dense (default, as before) = BlockDiagonal,
-# every block NS x NS, a dense pivoted LU per block. sparse = BlockSparse (sparse_block.jl): one shared pattern (the
-# symbolic Jacobian's entries, the diagonal and the fill of an LU without pivoting, in a fill-reducing species
-# order), a precomputed elimination program per cell, as KPP does in GEOS-Chem. For a large mechanism (GEOS-Chem
-# fullchem: 272 x 272 blocks, 4 % nonzero) the dense blocks do not fit at 0.5 x 0.625. Needs RESEACT_JAC=sym (the
-# default). The numbers agree with dense to round-off per solve, not bit for bit (other pivots, other order).
-const CHEM_LU = lowercase(get(ENV, "RESEACT_CHEM_LU", "dense"))
-CHEM_LU in ("dense", "sparse") || error("RESEACT_CHEM_LU must be dense or sparse, got $CHEM_LU")
-(CHEM_LU == "dense" || JACMODE == "sym") || error("RESEACT_CHEM_LU=sparse needs RESEACT_JAC=sym")
-(CHEM_LU == "dense" || CHEM_STEP != "fused") || error("RESEACT_CHEM_STEP=fused factorises dense blocks itself; it does not take RESEACT_CHEM_LU=sparse")
-jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = MapPolyester()) :
-                JACMODE == "sym" && BAND_MODE == "lanes" ?
-                    block_sym_jac_lanes(BANDL, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
-                                        gather_on_alg = REORDER == "threaded", order = BAND_ORDER)[1:2] :
-                JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
-                                                 gather_on_alg = REORDER == "threaded",
-                                                 lu = CHEM_LU == "sparse" ? :sparse : :dense) :
-                                   block_ad_jac(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester())
-if CHEM_LU == "sparse"
-    let J0 = mkjp(), pat = J0.pat
-        sc = bs_selfcheck(pat)
-        say(@sprintf("    chemistry matrix: sparse per cell (RESEACT_CHEM_LU=sparse): %d x %d blocks, %d structural nonzeros with the diagonal, %d slots with the fill (%.1f %% of a dense block), %d eliminations and %d updates per factorisation; %.1f MB per matrix copy; self-check against a dense pivoted LU: %.1e",
-                     pat.n, pat.n, pat.nnz_struct, pat.nnz, 100 * pat.nnz / pat.n^2, length(pat.lpos), length(pat.uij),
-                     sizeof(J0.vals) / 1e6, sc))
-        sc < 1e-8 || error("RESEACT_CHEM_LU=sparse: the self-check of the elimination program failed ($sc)")
-        BAND_MODE == "lanes" && say(@sprintf("    chemistry matrix order %s (RESEACT_BAND_ORDER); for comparison, the plan's own Markowitz LU pattern has %d slots",
-                                             BAND_ORDER, BANDL.lu_len))
+if !CELL_ENABLED
+    f_chem_cm!  = REORDER == "threaded" ? cellmajor_rhs_blocks(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester()) :
+                                          cellmajor_rhs(run.funcs[2], P.sm_of_cm)
+    # The chemistry W's block LU and solve run on Polyester's worker pool (MapPolyester), the pool EarthSciAST's kernels
+    # use: handed to ordinary Julia tasks between those kernels they wait on its spinning workers and run nearly serially.
+    # Bit-identical digest, 20% off the CONUS time loop on top of the generic LU. Needs an EarthSciMLBase checkout with
+    # MapPolyester (src/map_algorithm.jl + ext/polyester_map.jl; see README). Under sym the Jacobian's per-cell block fill
+    # runs on the same map (block_sym_jac).
+    jac_cm!, mkjp = JACMODE == "fd"  ? block_fd_jac(f_chem_cm!, P.NS, P.NC; alg = MapPolyester()) :
+                    JACMODE == "sym" && BAND_MODE == "lanes" ?
+                        block_sym_jac_lanes(BANDL, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
+                                            gather_on_alg = REORDER == "threaded", order = BAND_ORDER)[1:2] :
+                    JACMODE == "sym" ? block_sym_jac(BAND, P.sm_of_cm, P.NS, P.NC; alg = MapPolyester(),
+                                                     gather_on_alg = REORDER == "threaded",
+                                                     lu = CHEM_LU == "sparse" ? :sparse : :dense) :
+                                       block_ad_jac(run.funcs[2], P.sm_of_cm, P.NS, P.NC; alg = MapPolyester())
+    if CHEM_LU == "sparse"
+        let J0 = mkjp(), pat = J0.pat
+            sc = bs_selfcheck(pat)
+            say(@sprintf("    chemistry matrix: sparse per cell (RESEACT_CHEM_LU=sparse): %d x %d blocks, %d structural nonzeros with the diagonal, %d slots with the fill (%.1f %% of a dense block), %d eliminations and %d updates per factorisation; %.1f MB per matrix copy; self-check against a dense pivoted LU: %.1e",
+                         pat.n, pat.n, pat.nnz_struct, pat.nnz, 100 * pat.nnz / pat.n^2, length(pat.lpos), length(pat.uij),
+                         sizeof(J0.vals) / 1e6, sc))
+            sc < 1e-8 || error("RESEACT_CHEM_LU=sparse: the self-check of the elimination program failed ($sc)")
+            BAND_MODE == "lanes" && say(@sprintf("    chemistry matrix order %s (RESEACT_BAND_ORDER); for comparison, the plan's own Markowitz LU pattern has %d slots",
+                                                 BAND_ORDER, BANDL.lu_len))
+        end
     end
+    say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
+                                 JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
+                                                    "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
+else
+    say("    independent cells ($CELL_CHEM), symbolic Jacobian, $CELL_H_MAX s maximum")
 end
-say("    chem Jacobian: " * (JACMODE == "fd"  ? "finite difference" :
-                             JACMODE == "sym" ? "symbolic (EarthSciASTDiff band program, exact)" :
-                                                "ForwardDiff (exact)") * "; block LU/solve on MapPolyester")
 say("    state reorder around the model functions: " * (REORDER == "threaded" ?
     "a cell's values per task on MapPolyester (RESEACT_REORDER=threaded)" : "one thread (RESEACT_REORDER=serial)"))
 say(@sprintf("    tolerances: chemistry rtol %.1e atol %.1e (RESEACT_RTOL_CHEM, RESEACT_ATOL_CHEM); transport rtol %.1e (RESEACT_RTOL_TRANS) atol %.1e",
@@ -968,11 +1001,9 @@ if !isempty(START_ZARR)
     start_state!(run.u0, run.var_map, START_ZARR, T0; say = say)
     u = run.u0[P.sm_of_cm]
 end
-# RESEACT_CHEM: the chemistry system's name in the document (default "SuperFast"); the digest reads its O3, OH, NO2.
-const CHEM_NAME = get(ENV, "RESEACT_CHEM", "SuperFast")
-o3rng = P.base_pos[CHEM_NAME * ".O3"]:P.NS:P.N
-ohrng = P.base_pos[CHEM_NAME * ".OH"]:P.NS:P.N
-no2rng = P.base_pos[CHEM_NAME * ".NO2"]:P.NS:P.N
+o3rng = diagnostic_range(P,"O3")
+ohrng = diagnostic_range(P,"OH")
+no2rng = diagnostic_range(P,"NO2")
 
 if CHEM_LOOP == "threaded"   # chem tgrad is zero (autonomous over a step)
     tgz(g, u, p, t) = ((_TL_ON[] && g isa Vector{Float64}) ? _tl_zero!(g) : fill!(g, 0); nothing)
@@ -1011,10 +1042,12 @@ TRANSPORT_FORCING_TIME in ("stage", "midstep") ||
     error("RESEACT_TRANSPORT_FORCING_TIME must be stage or midstep, got $TRANSPORT_FORCING_TIME")
 const ANY_MIDSTEP = FORCING_TIME == "midstep" || TRANSPORT_FORCING_TIME == "midstep"
 const TFORCE = Ref(NaN)          # the current macro step's midpoint, set in the loop below
-f_chem_run!, jac_run! = FORCING_TIME == "midstep" ?
-    let f = f_chem_cm!, j = jac_cm!
-        ((du, u, p, t) -> f(du, u, p, TFORCE[]), (J, u, p, t) -> j(J, u, p, TFORCE[]))
-    end : (f_chem_cm!, jac_cm!)
+if !CELL_ENABLED
+    f_chem_run!, jac_run! = FORCING_TIME == "midstep" ?
+        let f = f_chem_cm!, j = jac_cm!
+            ((du, u, p, t) -> f(du, u, p, TFORCE[]), (J, u, p, t) -> j(J, u, p, TFORCE[]))
+        end : (f_chem_cm!, jac_cm!)
+end
 say("    chemistry time-dependent inputs at: " *
     (FORCING_TIME == "midstep" ?
         "the macro-step midpoint, as GEOS-Chem over its chemistry step (RESEACT_FORCING_TIME=midstep)" :
@@ -1047,7 +1080,7 @@ if ANY_MIDSTEP
                   "with $which=stage")
     end
 end
-fc = SciMLBase.ODEFunction(f_chem_run!; jac = jac_run!, jac_prototype = mkjp(), tgrad = tgz)
+fc = CELL_ENABLED ? nothing : SciMLBase.ODEFunction(f_chem_run!; jac = jac_run!, jac_prototype = mkjp(), tgrad = tgz)
 # RESEACT_CHEM_ALG: the method of the chemistry half. rosenbrock23 (the default: nothing changes) or trbdf2, the
 # method of the MTK paper version (there with a sparse factorisation per cell and each cell's own step sizes;
 # here on the block-diagonal system of all cells, with one step size for all of them).
@@ -1078,7 +1111,7 @@ chem_alg = CHEM_ALG == "rosenbrock23" ?
 # the whole macro step, with no error estimate, so no rejection and no check on the step either. Needs
 # RESEACT_KEEP_SOLVER=2 with the transport's first-step rule macro (its default). A macro step that fails and
 # is bisected is retried with ssprk43, as before.
-const TRANS_ALG = lowercase(get(ENV, "RESEACT_TRANS_ALG", "ssprk43"))
+const TRANS_ALG = lowercase(get(ENV, "RESEACT_TRANS_ALG", CELL_ENABLED ? "ssprk22" : "ssprk43"))
 const TRANS_FIXED = TRANS_ALG == "ssprk43" ? nothing :
                     TRANS_ALG == "ssprk22" ? OrdinaryDiffEqSSPRK.SSPRK22() :
                     TRANS_ALG == "ssprk33" ? OrdinaryDiffEqSSPRK.SSPRK33() :
@@ -1086,15 +1119,17 @@ const TRANS_FIXED = TRANS_ALG == "ssprk43" ? nothing :
 say("    chemistry method: $CHEM_ALG (RESEACT_CHEM_ALG); transport: " *
     (TRANS_FIXED === nothing ? "SSPRK43, adaptive" :
      uppercase(TRANS_ALG) * ", one fixed step per macro step, no error control (RESEACT_TRANS_ALG)"))
-say("    chemistry W = J - I/(g dt): " * (W_BUILD == "threaded" ? "built in one threaded pass over the blocks (RESEACT_W_BUILD=threaded)" :
-                                                              "built by the solver library, one thread (RESEACT_W_BUILD=generic)"))
-say("    chemistry Jacobian: " * (CHEM_JAC_GTOL == 0.03 ? "kept only across attempts of nearly equal step size, the library's default (RESEACT_CHEM_JAC_GTOL=0.03)" :
-    "kept until the step size differs by more than the fraction $CHEM_JAC_GTOL from the one it was made at, a rejection, or the next chemistry half (RESEACT_CHEM_JAC_GTOL)"))
-say("    chemistry attempt's vector arithmetic: " * (CHEM_STEP == "threaded" ? "the library's Rosenbrock23 routine copied, its passes on Polyester's pool (RESEACT_CHEM_STEP=threaded)" :
-    CHEM_STEP == "fused" ? "the library's Rosenbrock23 routine copied, its passes on Polyester's pool with W, the factorisation and the solves cell by cell inside them (RESEACT_CHEM_STEP=fused)" :
-                                                    "the solver library's routine, one thread (RESEACT_CHEM_STEP=library)"))
-say("    chemistry solver's own whole-state passes (first right-hand side, error norm, copies between attempts): " *
-    (CHEM_LOOP == "threaded" ? "on Polyester's pool (RESEACT_CHEM_LOOP=threaded)" : "the solver library's, one thread (RESEACT_CHEM_LOOP=library)"))
+if !CELL_ENABLED
+    say("    chemistry W = J - I/(g dt): " * (W_BUILD == "threaded" ? "built in one threaded pass over the blocks (RESEACT_W_BUILD=threaded)" :
+                                                                  "built by the solver library, one thread (RESEACT_W_BUILD=generic)"))
+    say("    chemistry Jacobian: " * (CHEM_JAC_GTOL == 0.03 ? "kept only across attempts of nearly equal step size, the library's default (RESEACT_CHEM_JAC_GTOL=0.03)" :
+        "kept until the step size differs by more than the fraction $CHEM_JAC_GTOL from the one it was made at, a rejection, or the next chemistry half (RESEACT_CHEM_JAC_GTOL)"))
+    say("    chemistry attempt's vector arithmetic: " * (CHEM_STEP == "threaded" ? "the library's Rosenbrock23 routine copied, its passes on Polyester's pool (RESEACT_CHEM_STEP=threaded)" :
+        CHEM_STEP == "fused" ? "the library's Rosenbrock23 routine copied, its passes on Polyester's pool with W, the factorisation and the solves cell by cell inside them (RESEACT_CHEM_STEP=fused)" :
+                                                        "the solver library's routine, one thread (RESEACT_CHEM_STEP=library)"))
+    say("    chemistry solver's own whole-state passes (first right-hand side, error norm, copies between attempts): " *
+        (CHEM_LOOP == "threaded" ? "on Polyester's pool (RESEACT_CHEM_LOOP=threaded)" : "the solver library's, one thread (RESEACT_CHEM_LOOP=library)"))
+end
 inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
 # RESEACT_KEEP_SOLVER: 0 (default, as before) = the splitting problem and both solvers are built anew for every
 # macro step, 288 times a simulated day. 1 = built once and re-initialised through the splitting package for every
@@ -1107,11 +1142,11 @@ inner_algs = (OrdinaryDiffEqSSPRK.SSPRK43(), chem_alg)
 # step of the previous macro step; auto = the solver library's automatic first step from the state the macro
 # step starts from (as the MTK paper version does per cell).
 # RESEACT_STEP_TRACE=<file> (with 2 only): one line per accepted inner step (size, rejected attempts before it).
-const KEEP_MODE = get(ENV, "RESEACT_KEEP_SOLVER", "0")
+const KEEP_MODE = get(ENV, "RESEACT_KEEP_SOLVER", CELL_ENABLED ? "2" : "0")
 KEEP_MODE in ("0", "1", "2") || error("RESEACT_KEEP_SOLVER must be 0, 1 or 2, got $KEEP_MODE")
 const KEEP_SOLVER = KEEP_MODE != "0"
 const DIRECT_SPLIT = KEEP_MODE == "2"
-const FIRST_DT = let w = Symbol.(strip.(split(lowercase(get(ENV, "RESEACT_FIRST_DT", "macro")), ',')))
+const FIRST_DT = let w = Symbol.(strip.(split(lowercase(get(ENV, "RESEACT_FIRST_DT", CELL_ENABLED ? "macro,first" : "macro")), ',')))
     length(w) in (1, 2) && all(r -> r in (:macro, :last, :first, :auto), w) ||
         error("RESEACT_FIRST_DT must be macro, last, first or auto, or two of them as <transport>,<chemistry>; got " *
               get(ENV, "RESEACT_FIRST_DT", "macro"))
@@ -1135,7 +1170,7 @@ say("    solvers: " * (KEEP_MODE == "0" ? "built anew for every macro step" :
 # the step only as err^-0.15 once the error is steady. standard = factor = 0.9 / err^(1/3), the textbook rule
 # for a third-order error estimate (KPP in GEOS-Chem: FacSafe / Err^(1/ELO)). Both keep the library's limits
 # (at most 10 times larger, at most 5 times smaller per step). Rosenbrock23 only.
-const CHEM_CONTROL = lowercase(get(ENV, "RESEACT_CHEM_CONTROL", "damped"))
+const CHEM_CONTROL = lowercase(get(ENV, "RESEACT_CHEM_CONTROL", CELL_ENABLED ? "standard" : "damped"))
 CHEM_CONTROL in ("damped", "standard") || error("RESEACT_CHEM_CONTROL must be damped or standard, got $CHEM_CONTROL")
 (CHEM_CONTROL == "damped" || CHEM_ALG == "rosenbrock23") || error("RESEACT_CHEM_CONTROL=standard is set up for rosenbrock23 only")
 const CHEM_TUNE = CHEM_CONTROL == "damped" ? nothing : function (children)
@@ -1154,13 +1189,18 @@ say("    chemistry step-size rule: " * (CHEM_CONTROL == "damped" ? "the library'
 # tolerance, which is what the MTK paper version and KPP guarantee by solving each cell on its own.
 # domain_own = the library's norm on a chemistry solver built by the runner the way `cell` builds it: the same
 # numbers as domain, kept as the check of that build.
-const CHEM_NORM = lowercase(get(ENV, "RESEACT_CHEM_NORM", "domain"))
+const CHEM_NORM = lowercase(get(ENV, "RESEACT_CHEM_NORM", CELL_ENABLED ? "cell" : "domain"))
 CHEM_NORM in ("domain", "domain_own", "cell") || error("RESEACT_CHEM_NORM must be domain, domain_own or cell, got $CHEM_NORM")
 (CHEM_NORM == "domain" || DIRECT_SPLIT) || error("RESEACT_CHEM_NORM=$CHEM_NORM needs RESEACT_KEEP_SOLVER=2")
 const CHEM_NORM_ARG = CHEM_NORM == "domain" ? nothing : CHEM_NORM == "domain_own" ? :default :
                       CHEM_LOOP == "threaded" ? _TLCellNorm(OpSplit.CellNorm(P.NS)) : OpSplit.CellNorm(P.NS)
-say("    chemistry error norm: " * (CHEM_NORM == "cell" ? "the largest of the cells' own root-mean-square errors (RESEACT_CHEM_NORM=cell)" :
-                                    "one root mean square over all cells (RESEACT_CHEM_NORM=$CHEM_NORM)"))
+if !CELL_ENABLED
+    say("    chemistry error norm: " * (CHEM_NORM == "cell" ? "the largest of the cells' own root-mean-square errors (RESEACT_CHEM_NORM=cell)" :
+                                        "one root mean square over all cells (RESEACT_CHEM_NORM=$CHEM_NORM)"))
+else
+    say("    per-cell acceptance with rapid decay check. Chemistry step counts sum over cells.")
+
+end
 # Forcing refresh at cadence boundaries: rewrite the live buffers in
 # run.merged_param from the discrete providers at time t, then rebuild the derived
 # discrete caches -- the functional equivalent of run.cb's affect!, which the
@@ -1267,6 +1307,7 @@ report(t, u, wall) = begin
 end
 
 # --------------------------------------------------------------------------- #
+const CELL_SPLIT = CELL_ENABLED ? build_cell_split(run,docs[2],P,u,f_trans_run!,CELL_SOURCE) : nothing
 # The macro-step loop.
 # --------------------------------------------------------------------------- #
 say("  t_hours  cos_sza     O3_min     O3_mean     O3_max      OH_max     NO2_mean  | rms_int  rms_wall  worst_int @cell_int    wall_s")
@@ -1292,14 +1333,18 @@ while t < T_END - 1e-9
         foreach(d -> d.materialize!(), run.dms)
         global fj_clock_s += time() - tc0
     end
-    res = lie_trotter_solve_bisect(f_trans_run!, fc, u, (t, tnext), run.p, inner_algs;
-        macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
-        reltols = (RTOL_TRANS, RTOL_CHEM), abstols = (ATOL_T, ATOL_CHEM), tune = CHEM_TUNE,
-        refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
-        direct = DIRECT_SPLIT, first_dt = FIRST_DT, chem_norm = CHEM_NORM_ARG, trans_fixed = TRANS_FIXED,
-        trace = TRACE_IO,
-        on_bisect = (a, b) -> (global nbisect += 1;
-                               say(@sprintf("    bisecting [%.0f, %.0f]", a, b))))
+    res = if CELL_ENABLED
+        advance_cells!(CELL_SPLIT,u,t,tnext,TFORCE[],refresh_forcing)
+    else
+        lie_trotter_solve_bisect(f_trans_run!, fc, u, (t, tnext), run.p, inner_algs;
+            macro_dt = tnext - t, min_macro_dt = MIN_MACRO_DT,
+            reltols = (RTOL_TRANS, RTOL_CHEM), abstols = (ATOL_T, ATOL_CHEM), tune = CHEM_TUNE,
+            refresh = refresh_forcing, forcing_tstops = run.tstops, clamp_nonneg = true, keep = KEPT,
+            direct = DIRECT_SPLIT, first_dt = FIRST_DT, chem_norm = CHEM_NORM_ARG, trans_fixed = TRANS_FIXED,
+            trace = TRACE_IO,
+            on_bisect = (a, b) -> (global nbisect += 1;
+                                   say(@sprintf("    bisecting [%.0f, %.0f]", a, b))))
+    end
     # A macro step that did not succeed must NOT be papered over by advancing t:
     # the state comes back unchanged, so the run marches on producing a frozen
     # trajectory that still LOOKS like a completed simulation. Report which

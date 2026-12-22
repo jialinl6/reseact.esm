@@ -131,6 +131,92 @@ sbatch tools/diag/adjoint_conus_5d.sbatch          # 5-day CONUS gradient (the d
 sbatch --export=ALL,RESEACT_ADJ_NMACRO=576 tools/diag/adjoint_conus_5d.sbatch   # 48 h
 ```
 
+### Independent chemistry in the CPU forward runner
+
+The example uses the bundled SuperFast model on the 94 × 51 × 30 North
+America grid. Set the usual
+meteorology, date, emissions and seed options for the window. For a
+20-thread allocation, the solver options for this configuration are
+
+```bash
+RESEACT_RES=0.5x0.625_NA RESEACT_NLEV=30 RESEACT_CELL_CHEM=absolute \
+    julia --project=run-model-jl -t 20 run_reseact.jl
+```
+
+The option selects transport-first Lie–Trotter splitting every 300 s,
+SSPRK22, midpoint forcing, and independent Rosenbrock23 steps of at most
+75 s per cell. It uses the symbolic chemistry Jacobian and shares symbolic
+PPM faces and edges. Each trial must pass the cell RMS check (relative
+tolerance 1e-2, absolute tolerance 1e-6 ppb) and each species may drop by
+at most half its starting magnitude plus half the absolute tolerance.
+`combined` uses the maximum endpoint-scaled component error in place of
+the RMS and keeps the same decay limit. Reported chemistry step counts
+sum over cells. A failed transport interval or stalled cell stops the run.
+
+Unset the option or use `off` to keep the shared solver with its own
+settings. Selecting `off` alone does not configure the B benchmark.
+Set `RESEACT_SHARE_PPM=1` to share face fluxes and interpolated edges,
+or `0` for the original expressions. The default is `1` with independent
+cells and `0` with shared chemistry. For controlled comparisons set the
+transport algorithm, tolerances, forcing time and state reordering explicitly
+since their defaults can also differ between chemistry modes.
+
+#### Using a different mechanism
+
+Set `RESEACT_MODEL` to the coupled document. The runner finds the one
+pointwise `operator_compose` with `Transport3D`. It copies the connected
+scalar models and reaction systems to a one-cell document, retaining the
+original compositions, translations and relative references. A component
+can be declared in either `models` or `reaction_systems`.
+
+- Each cell state must correspond to one transported tracer in the grid
+  chemistry split. The only extra state is `Transport3D.m`, with zero
+  chemistry tendency. The cell RMS includes its zero error. The runner's
+  existing diagnostics require unique O3, OH and NO2 state names.
+- Use `variable_map` with `param_to_var` for external inputs. Each field
+  needs one producer on (lon, lat, lev) independent of the evolving states.
+  Other parameters must be finite scalars in the compiled grid model.
+  Model-specific forcing providers, rates and seed mappings are still
+  the responsibility of the coupled configuration.
+- The shared PPM optimization checks the standard three-axis transport
+  templates and their boundary stencils. It preserves the original flux
+  expressions. Disable it for a different stencil.
+- The cell solver uses dense LU on each worker. Check the cost and memory
+  before using a large mechanism. A sparse backend is still pending.
+  At startup the runner warns once if the document, grid (including its
+  origin), or chemistry tolerances differ from the example configuration.
+  The warning allows exploratory runs to proceed. Check a new combination
+  against a tighter reference before relying on the 75 s cap and decay
+  limit. Incompatible algorithms and invalid tolerances remain errors.
+
+Forcing providers are selected separately from the solver. List the
+fields the coupled document actually reads, using the variable names
+in the input files. A comma separates fields within a list.
+
+| Environment variable | Meaning when set | Default |
+| --- | --- | --- |
+| `RESEACT_GEOSFP_A3CLD_EXTRA` | Extra GEOS-FP A3cld fields such as `QL` | None |
+| `RESEACT_NEI_SPECIES` | Species in the merged NEI file | `NO,NO2,CO,ISOP,FORM` |
+| `RESEACT_NEI_ELEVATED` | Sector lists such as `ptegu:NO,NO2;othpt:CO` | Merged list in all six sectors |
+
+Quote the elevated list in the shell. Once a nonempty list is supplied,
+omitted sectors supply no fields. The available sector names are
+`ptegu`, `ptnonipm`, `pt_oilgas`, `othpt`, `cmv_c3` and `cmv_c1c2`.
+
+Run the small layout and integration tests from the repository root
+with the same sibling EarthSciMLBase checkout used by the runner.
+
+```bash
+julia --project=run-model-jl -t 4 tools/cell_chemistry/runtests.jl
+```
+
+The Reactant and adjoint drivers have separate numerical implementations and reject a
+request for the native cell solver. Their gradients do not describe this
+forward trajectory. Local checks of chemistry derivatives hold the
+accepted step sequence fixed. Differentiating a full trajectory also
+requires matching SSPRK22 transport, field extraction, forcing refresh,
+the nonnegative clamp and replay of each cell's accepted steps.
+
 ### Resolution
 
 `RESEACT_RES` selects the GEOS-FP grid; the row carries the URL, the cell

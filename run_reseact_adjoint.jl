@@ -10,7 +10,8 @@
 #
 # ITS DEFAULT IS A FULL-SCALE RUN: CONUS at 13x7x72 for 1,440 macro steps of
 # 300 s = FIVE DAYS of simulation, with `clamp_nonneg` on and no jitter, i.e. a
-# gradient of the trajectory the production runner actually integrates. The 48 h
+# gradient of this driver's own trajectory. Independent-cell native runs
+# use a different step sequence and are outside this driver's scope. The 48 h
 # gradient recorded below was the staging post for exactly this. Under the
 # current defaults (fast step + 8 chemistry shards, 2026-09-05) the 48 h loop
 # runs in 47 min and five days project to ~2 h of loop plus ~20 min of setup on
@@ -778,6 +779,10 @@
 # so 0.1.1 is NEWER than 0.9.1 and the pin above reads as an upgrade when it is not.
 # ===========================================================================
 
+# This driver builds its own time integration and cannot replay native per-cell steps.
+get(ENV, "RESEACT_CELL_CHEM", "off") == "off" ||
+    error("The adjoint runner does not support RESEACT_CELL_CHEM. Independent cells are native forward only. " *
+          "Unset the option to run this driver's own solver, which produces a different trajectory.")
 const REPO = @__DIR__
 const DEMO = lowercase(get(ENV, "RESEACT_DEMO", "adjoint"))
 DEMO in ("adjoint", "forward", "both") ||

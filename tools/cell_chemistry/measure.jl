@@ -1,3 +1,4 @@
+using Printf: @sprintf
 # Optional instrumentation. Live bytes after a full collection estimate the
 # retained Julia heap. Linux RSS also includes native allocations and code.
 const CELL_PROFILE = get(ENV, "RESEACT_CELL_PROFILE", "0") == "1"

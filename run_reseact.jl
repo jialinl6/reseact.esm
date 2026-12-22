@@ -101,6 +101,8 @@
 #   RESEACT_SEED_NC    start the states a netCDF seed file names from it (tools/seed_state.jl)
 #   RESEACT_START_ZARR start from the record at T0 of this store, written by an earlier
 #                      run with RESEACT_ZARR          (default: none = the default initial state)
+#   RESEACT_CELL_CHECKPOINT=1 also write final cell step proposals next to the store,
+#                      and require them when resuming from its final record.
 #   RESEACT_OUT_EVERY  write one record every N macro steps  (default 12 = hourly)
 #   RESEACT_FLUSH_EVERY  commit the sink every N written records (default 12)
 #   RESEACT_CSV        also write the digest as CSV   (default: none)
@@ -724,12 +726,18 @@ if SHARE_PPM
 end
 if CELL_ENABLED
     include(joinpath(CELL_DIR,"grid_layout.jl"))
+    include(joinpath(CELL_DIR,"checkpoint.jl"))
     include(joinpath(CELL_DIR,"driver.jl"))
     validate_cell_mode()
     const CELL_SOURCE = JSON3.read(read(MODEL,String), Dict{String,Any})
     say("    cell chemistry lift = $(cell_components(CELL_SOURCE).root)")
 end
 say("    shared PPM faces and edges = $SHARE_PPM")
+const CELL_CHECKPOINT = get(ENV,"RESEACT_CELL_CHECKPOINT","0") == "1"
+if CELL_CHECKPOINT
+    CELL_ENABLED && !isempty(ZARR) && iszero(rem(SOLVE_SECS,MACRO_DT*OUT_EVERY)) ||
+        error("Cell checkpoints need independent cells and a gridded output at the final step")
+end
 const NDAYS = forcing_days_for(T0, T_END)
 say("=== $LABEL : build ($(basename(MODEL))) grid=$(GRID_MP["NLON"])x$(GRID_MP["NLAT"])x$NLEV_EFF " *
     "T0=$(round(Int,T0)) window=$(round(SOLVE_SECS/3600, digits=2)) h macro_dt=$(round(Int,MACRO_DT)) ===")
@@ -1316,6 +1324,9 @@ end
 
 # --------------------------------------------------------------------------- #
 const CELL_SPLIT = CELL_ENABLED ? build_cell_split(run,docs[2],P,u,f_trans_run!,CELL_SOURCE) : nothing
+if CELL_CHECKPOINT && !isempty(START_ZARR)
+    cell_checkpoint!(:read,START_ZARR,cell_checkpoint_header(T0,P),CELL_SPLIT.chem.guesses)
+end
 build_measure("ready"; collect_heap=true)
 # The macro-step loop.
 # --------------------------------------------------------------------------- #
@@ -1416,6 +1427,9 @@ FJ_CLOCK && say(@sprintf("FJCLOCK buffer writes + re-materialization of all disc
 if sink !== nothing
     EA.sink_flush!(sink); EA.sink_close!(sink)
     say("  gridded output committed: $ZARR")
+    if CELL_CHECKPOINT && ok && t == T_END
+        cell_checkpoint!(:write,ZARR,cell_checkpoint_header(t,P),CELL_SPLIT.chem.guesses)
+    end
 end
 
 o3m = [r.o3_mean for r in rows]

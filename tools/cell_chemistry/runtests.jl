@@ -235,3 +235,18 @@ end
     end
     @test_throws ErrorException CellGrid(EA.StateLayout(String[],["q"=>([1,2,1],[4,3,2])]))
 end
+
+include("checkpoint.jl")
+@testset "Final per-cell proposals" begin
+    mktempdir() do dir
+        path = joinpath(dir,"fields.zarr")
+        v = [75.,nextfloat(0.1),48.212]
+        cell_checkpoint!(:write,path,"metadata",v)
+        w = zeros(3)
+        cell_checkpoint!(:read,path,"metadata",w)
+        @test isequal(v,w)
+        @test_throws ErrorException cell_checkpoint!(:read,path,"mismatch",w)
+        @test_throws ErrorException cell_checkpoint!(:read,path,"metadata",zeros(2))
+        @test_throws ErrorException cell_checkpoint!(:write,path,"metadata",[0.,1.])
+    end
+end

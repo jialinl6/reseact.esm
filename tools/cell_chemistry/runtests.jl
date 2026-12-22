@@ -10,6 +10,7 @@ const CELL_CHEM = "absolute"
 say(s) = nothing
 include("cell_document.jl")
 include("measure.jl")
+include("grid_layout.jl")
 include("driver.jl")
 
 @testset "Independent chemistry validation warning" begin
@@ -220,4 +221,17 @@ end
     n = 40; entries = [(i,j) for i in 1:n for j in 1:n if i==j || i==1 || j==1]
     @test BlockSparsePattern(n,entries;order=:markowitz).nnz == length(entries)
     @test BlockSparsePattern(n,entries;order=:natural).nnz == n^2
+end
+
+@testset "Block layout agrees with per-key output gridding" begin
+    vm = EA.StateLayout(String[], [s=>([1,1,1],[4,3,2]) for s in ("b","a","Transport3D.m")])
+    g = CellGrid(vm)
+    p = cellmajor_perm(g)
+    @test p.cells == sort(vec(Tuple.(CartesianIndices(g.shape))))
+    @test p.sm_of_cm == [vm["$b[$x,$y,$z]"] for (x,y,z) in p.cells for b in sort(p.bases)]
+    @test p.cm_of_sm == invperm(p.sm_of_cm)
+    for (new,old) in zip(EA.derive_output_gridding(g), EA.derive_output_gridding(vm))
+        @test all(k->getfield(new,k)==getfield(old,k),fieldnames(EA.VarGridding))
+    end
+    @test_throws ErrorException CellGrid(EA.StateLayout(String[],["q"=>([1,2,1],[4,3,2])]))
 end

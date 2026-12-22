@@ -138,19 +138,23 @@ function input_program(doc,targets,fixed,literal,cell,grid,perm)
     say("INPUT build $(round(time()-tm,digits=2)) s, $(length(u)) slots")
     # Resolve each field's contiguous range from the actual layout, verify it
     # against every (lon,lat,lev) before using the fast packing loop.
-    offsets = Int[]
-    # Solver cells have level varying fastest, whereas StateLayout has
-    # longitude varying fastest. Reuse one verified permutation across fields.
-    order = zeros(Int,perm.NC)
-    for i in eachindex(targets)
-        name = "CellInputs.F$i"
-        offset = vm["$name[1,1,1]"] - 1
-        for (c,(x,y,z)) in enumerate(perm.cells)
-            slot = vm["$name[$x,$y,$z]"] - offset
-            i == 1 && (order[c] = slot)
-            slot == order[c] || error("different field ordering for $name at $c")
+    if isdefined(@__MODULE__, :CellGrid) && grid.var_map isa CellGrid
+        offsets,order = input_blocks(vm,grid.var_map,perm,length(targets))
+    else
+        offsets = Int[]
+        # Solver cells have level varying fastest, whereas StateLayout has
+        # longitude varying fastest. Reuse one verified permutation across fields.
+        order = zeros(Int,perm.NC)
+        for i in eachindex(targets)
+            name = "CellInputs.F$i"
+            offset = vm["$name[1,1,1]"] - 1
+            for (c,(x,y,z)) in enumerate(perm.cells)
+                slot = vm["$name[$x,$y,$z]"] - offset
+                i == 1 && (order[c] = slot)
+                slot == order[c] || error("different field ordering for $name at $c")
+            end
+            push!(offsets,offset)
         end
-        push!(offsets,offset)
     end
     isempty(targets) || sort(order) == 1:perm.NC || error("Invalid grid input ordering")
     @assert length(unique(offsets)) == length(targets)

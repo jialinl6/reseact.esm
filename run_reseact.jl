@@ -723,6 +723,7 @@ if SHARE_PPM
     include(joinpath(CELL_DIR,"shared_edges.jl"))
 end
 if CELL_ENABLED
+    include(joinpath(CELL_DIR,"grid_layout.jl"))
     include(joinpath(CELL_DIR,"driver.jl"))
     validate_cell_mode()
     const CELL_SOURCE = JSON3.read(read(MODEL,String), Dict{String,Any})
@@ -861,6 +862,9 @@ end
 # Cell-major reorder + block chemistry Jacobian (the block-diagonal structure is
 # only contiguous once the state is permuted species-major -> cell-major).
 # --------------------------------------------------------------------------- #
+if CELL_ENABLED && get(ENV,"RESEACT_CELL_LAYOUT","0") == "1"
+    run = merge(run,(;var_map=CellGrid(run.var_map)))
+end
 P = cellmajor_perm(run.var_map)
 build_measure("permutation")
 # RESEACT_REORDER: how the state is moved between the solvers' order (cell-major) and the model functions' order

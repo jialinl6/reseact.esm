@@ -1230,12 +1230,26 @@ end
 # run.merged_param from the discrete providers at time t, then rebuild the derived
 # discrete caches -- the functional equivalent of run.cb's affect!, which the
 # split solver cannot fire.
+# Optional for independent cells with a midpoint photolysis clock. advance_cells!
+# refreshes weather after chemistry. Until the next clock write, the only
+# consumers are diagnostics and output, which read the state and native pressure
+# buffer directly. The clock write rebuilds every cache before transport. Avoid
+# filling them in between with the previous midpoint and the new weather.
+# Leave the final boundary, shared integrator and unclocked models unchanged.
+const CELL_DEFER_REFRESH = CELL_ENABLED && FJ_CLOCK &&
+    get(ENV, "RESEACT_CELL_DEFER_REFRESH", "0") == "1"
+const DEFERRED_REFILLS = Ref(0)
 disc = Dict(String(k) => prov for (k, prov) in ff.providers if !EA.provider_is_const(prov))
 refresh_forcing = t -> begin
     for (k, prov) in disc
         run.merged_param[k] .= EA._provider_const_field(EA.provider_sample(prov, t), k)
     end
-    foreach(d -> d.materialize!(), run.dms)
+    if CELL_DEFER_REFRESH && t < T_END
+        DEFERRED_REFILLS[] += 1
+    else
+        foreach(d -> d.materialize!(), run.dms)
+    end
+    nothing
 end
 
 # --- gridded streaming output (EarthSciAST sink protocol; EarthSciIO Zarr v3) ---
@@ -1432,6 +1446,7 @@ while t < T_END - 1e-9
     end
 end
 solve_s = time() - ts
+CELL_DEFER_REFRESH && say("CELL deferred weather cache refills=$(DEFERRED_REFILLS[])")
 FJ_CLOCK && say(@sprintf("FJCLOCK buffer writes + re-materialization of all discrete caches: %.3f s over %d macro steps (%.4f s per step), inside solve_s", fj_clock_s, nstep, fj_clock_s / max(nstep, 1)))
 if sink !== nothing
     EA.sink_flush!(sink); EA.sink_close!(sink)
